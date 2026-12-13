@@ -1,10 +1,10 @@
 # Praxis Relay
 
-Version 1.2.0 adds native device-code sign-in to desktop and headless, with
-no Python, browser on the relay host, or localhost callback required. The same
-safe account replacement, two slots, quota routing and Fast mode remain available.
-macOS downloads include separate Intel and Apple Silicon packages plus Universal.
-Intel builds receive native macOS Tahoe qualification.
+Version 1.3.0 adds signed, user-initiated updates, short WAV inputs and a
+[client guide for agents](AGENT-GUIDE.md). The relay keeps the model catalog
+dynamic. `gpt-6.3-astra` is available when supported by the active account.
+The offline Codex protocol fallback is 0.177.4. Automatic version discovery and
+the explicit `RELAY_CODEX_VERSION` override remain available.
 
 A local OpenAI-compatible API backed by your ChatGPT subscription. A native
 **Tauri desktop app** and a separate **headless executable** share one Rust
@@ -26,6 +26,38 @@ can require approval in Privacy & Security for an Internet download. The minimum
 macOS version is 13.3. The Linux desktop uses GTK 3 and WebKitGTK 4.1; DEB/RPM
 metadata installs the runtime dependencies. Debian 12 and Fedora 44 are the
 installed-package validation targets. A headless archive needs no display.
+
+## Updating
+
+**First upgrade from 1.2.0 or earlier** — download the matching package from
+[GitHub Releases](https://github.com/josephsteuerjr/praxis-relay/releases/latest)
+once, verify its SHA-256 against `SHA256SUMS`, wait for requests to finish and
+quit the old process. Extract the Windows ZIP (both executables) or the contents
+of the Unix headless folder over the old program files. Keep `local_auth` and
+any `RELAY_AUTH_DIR` override intact. Use the normal installer for managed apps.
+
+Starting with 1.3.0, use **Настройки → Данные → Проверить обновления** and confirm
+the proposed version and platform. Windows waits for active requests, installs
+the portable files and reopens the window with the same API state. No background
+installation takes place. For headless use the following commands.
+
+```text
+praxis-relay-headless update-check
+praxis-relay-headless update
+```
+
+Run the second command after requests finish and all processes using the portable
+folder have exited. Restart `serve` as usual. On macOS applications and packaged
+Linux installations the updater saves a verified DMG, DEB or RPM in Downloads.
+The GUI asks the OS to open it. Quit the old app and finish installation with
+Finder or the package manager. Embedded copies are managed by their host.
+
+The updater accepts a newer stable GitHub release for this repository, verifies
+`UPDATE.json.sig` against a pinned Ed25519 key and checks package length and
+SHA-256 before extraction. It replaces only named program files and documents.
+A failed launch check restores the old files. To revert manually, quit the
+program and restore the corresponding `.relay-previous-*` files, or reinstall
+the previous native package. Keep the profile and user files in place.
 
 ## Desktop
 
@@ -124,8 +156,13 @@ The listener always binds to loopback; do not share the key or data directory.
 
 - `POST /v1/chat/completions` (also `/chat/completions`): final JSON with `stream`
   false/absent, SSE with true; tool calls and vision. Omitted tool `strict` stays
-  false, explicit schemas are preserved, successful completion closes the choice,
-  and interrupted visible output is not silently replayed.
+  false. In strict schemas the relay moves `uniqueItems: true` to an instruction
+  on the wire. Validate uniqueness in the client before executing a function.
+  SSE sends one final choice followed by `[DONE]` only on successful completion.
+  A partial tool call or text without that terminal cannot authorize execution.
+  One `input_audio` user part may carry a canonical mono PCM16 16 kHz WAV up
+  to 30 seconds. Supply video as ordered frames and optional matching sound.
+  There is no MP4 upload or speech synthesis endpoint.
   Optional `cache_control` metadata on content blocks and tool declarations is
   accepted and ignored for compatible clients such as Ouroboros. These hints do
   not enable Anthropic cache/TTL semantics on the Codex subscription route;

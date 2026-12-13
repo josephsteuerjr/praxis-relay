@@ -1,8 +1,9 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-use praxis_relay::service::Relay;
+use praxis_relay::{service::Relay, update};
 use serde_json::Value;
 use std::sync::Arc;
+use tauri::Emitter;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -10,6 +11,46 @@ use tauri::{
 };
 mod platform;
 use platform::show;
+
+#[tauri::command]
+async fn relay_update(
+    window: tauri::WebviewWindow,
+    relay: tauri::State<'_, Arc<Relay>>,
+    version: Option<String>,
+) -> Result<Value, String> {
+    let report = |message: String| {
+        let _ = window.emit("update-progress", message);
+    };
+    let result = update::fetch(version.as_deref(), &report)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    let message = match result {
+        update::State::Info(s) => s,
+        update::State::Available(v, s, portable) => {
+            return Ok(serde_json::json!({"message":s,"version":v,"portable":portable}))
+        }
+        update::State::Ready(p) if p.native() => p.package(true).map_err(|e| format!("{e:#}"))?,
+        update::State::Ready(p) => {
+            report("Ожидаю завершения запросов…".into());
+            let start = relay
+                .drain_for_update()
+                .await
+                .map_err(|e| format!("{e:#}"))?;
+            report("Устанавливаю обновление и перезапускаю окно…".into());
+            if let Err(e) = p.handoff(start) {
+                relay
+                    .inner()
+                    .cancel_update(start)
+                    .await
+                    .map_err(|err| format!("{e:#}. {err:#}"))?;
+                return Err(format!("{e:#}"));
+            }
+            window.app_handle().exit(0);
+            "Перезапуск…".into()
+        }
+    };
+    Ok(serde_json::json!({"message":message}))
+}
 
 #[tauri::command]
 async fn relay_command(
@@ -20,6 +61,12 @@ async fn relay_command(
     port: Option<u16>,
     settings: Option<Value>,
 ) -> Result<Value, String> {
+    if op == "update_ready" {
+        update::desktop_ready().map_err(|e| format!("{e:#}"))?;
+        return Ok(Value::String(
+            std::env::var("RELAY_UPDATE_RESULT").unwrap_or_default(),
+        ));
+    }
     if op == "configure" {
         return relay
             .configure(settings.unwrap_or(Value::Null))
@@ -61,9 +108,16 @@ fn window_command(window: tauri::WebviewWindow, action: String) -> Result<bool, 
 }
 
 fn main() {
+    let mut context = tauri::generate_context!();
+    if std::env::args().nth(1).as_deref() == Some("--update-probe") {
+        if std::env::args().nth(2).as_deref() != Some(env!("CARGO_PKG_VERSION")) {
+            std::process::exit(1)
+        }
+        return;
+    }
+    let idle_api = std::env::args().any(|a| a == "--idle-api");
     let start_api = std::env::args().any(|argument| argument == "--start-api");
     let minimized = std::env::args().any(|argument| argument == "--minimized");
-    let mut context = tauri::generate_context!();
     let root = praxis_relay::auth_root().expect("Relay data directory unavailable");
     std::fs::create_dir_all(&root).expect("Relay data directory is not writable");
     let root = std::fs::canonicalize(root).expect("Relay data directory cannot be resolved");
@@ -73,11 +127,22 @@ fn main() {
     root.to_string_lossy().to_lowercase().hash(&mut identity);
     #[cfg(not(windows))]
     root.hash(&mut identity);
-    let instance = format!("{}.profile{:016x}", context.config().identifier, identity.finish());
+    let instance = format!(
+        "{}.profile{:016x}",
+        context.config().identifier,
+        identity.finish()
+    );
     #[cfg(not(target_os = "linux"))]
-    { context.config_mut().identifier = instance.clone(); }
+    {
+        context.config_mut().identifier = instance.clone();
+    }
     let application = tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::Builder::new().dbus_id(instance).callback(|app, _, _| show(app)).build())
+        .plugin(
+            tauri_plugin_single_instance::Builder::new()
+                .dbus_id(instance)
+                .callback(|app, _, _| show(app))
+                .build(),
+        )
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             app.set_menu(tauri::menu::Menu::default(app.handle())?)?;
@@ -142,7 +207,7 @@ fn main() {
                     }
                 })
                 .build(app)?;
-            let startup_ok = if preferences.auto_start_api || start_api {
+            let startup_ok = if (preferences.auto_start_api && !idle_api) || start_api {
                 match tauri::async_runtime::block_on(relay.start()) {
                     Ok(()) => true,
                     Err(error) => {
@@ -153,6 +218,9 @@ fn main() {
             } else {
                 true
             };
+            if !startup_ok && std::env::var_os("RELAY_UPDATE_READY").is_some() {
+                std::process::exit(1);
+            }
             if !(preferences.start_in_tray || minimized)
                 || !startup_ok
                 || !platform::tray_available()
@@ -175,7 +243,11 @@ fn main() {
             }
             _ => {}
         })
-        .invoke_handler(tauri::generate_handler![relay_command, window_command])
+        .invoke_handler(tauri::generate_handler![
+            relay_command,
+            relay_update,
+            window_command
+        ])
         .build(context);
     let application = match application {
         Ok(application) => application,

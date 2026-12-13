@@ -431,6 +431,14 @@
         </div>
         <div class="settings-panel" id="settings-data" role="tabpanel" hidden>
           <div class="setting-group">
+            <h2>Обновление реле</h2>
+            <p id="update-status" role="status" style="overflow-wrap:anywhere">Проверить стабильный выпуск на GitHub. Автоматической установки нет.</p>
+            <div class="account-actions">
+              <button id="check-update">Проверить обновления</button>
+              <button class="primary" id="install-update" hidden>Обновить</button>
+            </div>
+          </div>
+          <div class="setting-group">
             <h2>Хранилище и версии</h2>
             <label>Хранилище</label><code id="auth-dir" class="path"></code>
             <p>

@@ -19,6 +19,7 @@ use url::Url;
 // 0.153.0 and is the identifier OpenAI published.
 pub const FALLBACK_MODELS: &[&str] = &[
     "gpt-6-astra",
+    "gpt-6.3-astra",
     "gpt-5.6-sol",
     "gpt-5.6-terra",
     "gpt-5.6-luna",
@@ -148,6 +149,7 @@ impl ChatRequest {
         }
 
         let mut image_count = 0usize;
+        let mut audio_seen = false;
 
         for (message_index, message) in self.messages.iter().enumerate() {
             let Some(MessageContent::Parts(parts)) = &message.content else {
@@ -162,6 +164,21 @@ impl ChatRequest {
             }
 
             for (part_index, part) in parts.iter().enumerate() {
+                if let MessageContentPart::InputAudio { input_audio } = part {
+                    let param =
+                        format!("messages[{message_index}].content[{part_index}].input_audio");
+                    if message.role != "user" || audio_seen {
+                        return Err(RequestValidationError::new(
+                            param,
+                            "only one input_audio part is supported, in a user message",
+                        ));
+                    }
+                    audio_seen = true;
+                    input_audio
+                        .validate()
+                        .map_err(|why| RequestValidationError::new(param, why))?;
+                    continue;
+                }
                 let MessageContentPart::ImageUrl { image_url } = part else {
                     continue;
                 };
@@ -240,7 +257,9 @@ impl Message {
                 .iter()
                 .filter_map(|part| match part {
                     MessageContentPart::Text { text } => Some(text.as_str()),
-                    MessageContentPart::ImageUrl { .. } => None,
+                    MessageContentPart::ImageUrl { .. } | MessageContentPart::InputAudio { .. } => {
+                        None
+                    }
                 })
                 .collect(),
         }
@@ -264,6 +283,45 @@ pub enum MessageContentPart {
     Text { text: String },
     #[serde(rename = "image_url")]
     ImageUrl { image_url: ImageUrlContent },
+    #[serde(rename = "input_audio")]
+    InputAudio { input_audio: InputAudioContent },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct InputAudioContent {
+    pub data: String,
+    pub format: String,
+}
+
+impl InputAudioContent {
+    /// Canonical PCM only. No external URL, playlist, metadata or extra chunks.
+    fn validate(&self) -> Result<(), &'static str> {
+        const LIMIT: usize = 44 + 30 * 16000 * 2;
+        if self.format != "wav" || self.data.len() > LIMIT.div_ceil(3) * 4 {
+            return Err("expected at most 30 seconds of mono PCM16 16 kHz wav");
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&self.data)
+            .map_err(|_| "invalid input_audio base64")?;
+        let n = bytes.len();
+        if !(46..=LIMIT).contains(&n)
+            || !n.is_multiple_of(2)
+            || &bytes[..4] != b"RIFF"
+            || bytes[4..8] != ((n - 8) as u32).to_le_bytes()
+            || &bytes[8..16] != b"WAVEfmt "
+            || bytes[16..20] != 16u32.to_le_bytes()
+            || bytes[20..24] != [1, 0, 1, 0]
+            || bytes[24..28] != 16000u32.to_le_bytes()
+            || bytes[28..32] != 32000u32.to_le_bytes()
+            || bytes[32..36] != [2, 0, 16, 0]
+            || &bytes[36..40] != b"data"
+            || bytes[40..44] != ((n - 44) as u32).to_le_bytes()
+        {
+            return Err("expected canonical mono PCM16 16 kHz wav");
+        }
+        Ok(())
+    }
 }
 
 // Compatible clients may attach Anthropic-style cache metadata to content
@@ -283,6 +341,8 @@ impl<'de> Deserialize<'de> for MessageContentPart {
                 #[serde(rename = "cache_control")]
                 _cache_control: Option<serde::de::IgnoredAny>,
             },
+            #[serde(rename = "input_audio")]
+            InputAudio { input_audio: InputAudioContent },
             #[serde(rename = "image_url")]
             ImageUrl {
                 image_url: ImageUrlContent,
@@ -292,6 +352,7 @@ impl<'de> Deserialize<'de> for MessageContentPart {
         }
         Ok(match Wire::deserialize(deserializer)? {
             Wire::Text { text, .. } => Self::Text { text },
+            Wire::InputAudio { input_audio } => Self::InputAudio { input_audio },
             Wire::ImageUrl { image_url, .. } => Self::ImageUrl { image_url },
         })
     }
@@ -709,6 +770,75 @@ mod tests {
             }]
         }))
         .expect("request fixture should deserialize")
+    }
+
+    fn wav(n: usize) -> Vec<u8> {
+        let mut b =
+            b"RIFF....WAVEfmt \x10\0\0\0\x01\0\x01\0\x80\x3e\0\0\x00\x7d\0\0\x02\0\x10\0data...."
+                .to_vec();
+        assert_eq!(b.len(), 44);
+        b[4..8].copy_from_slice(&((n + 36) as u32).to_le_bytes());
+        b[40..44].copy_from_slice(&(n as u32).to_le_bytes());
+        b.resize(n + 44, 0);
+        b
+    }
+
+    fn audio_part(bytes: &[u8]) -> serde_json::Value {
+        json!({"type":"input_audio","input_audio":{
+            "format":"wav","data":base64::engine::general_purpose::STANDARD.encode(bytes)
+        }})
+    }
+
+    #[test]
+    fn one_user_wav_and_no_payload_in_text() {
+        let a = audio_part(&wav(3200));
+        let req = request_with(
+            "gpt-6.3-astra",
+            "user",
+            json!([a, {"type":"text","text":"listen"}]),
+        );
+        req.validate_content().unwrap();
+        assert_eq!(req.messages[0].text_content(), "listen");
+        for role in ["tool", "assistant", "system", "developer"] {
+            assert!(request_with("x", role, json!([a]))
+                .validate_content()
+                .is_err());
+        }
+        let mut dup = req.clone();
+        dup.messages.push(req.messages[0].clone());
+        assert!(dup.validate_content().is_err());
+    }
+
+    #[test]
+    fn wav_bounds_and_consistency() {
+        let valid = |b: &[u8]| {
+            request_with("x", "user", json!([audio_part(b)]))
+                .validate_content()
+                .is_ok()
+        };
+        assert!(valid(&wav(960000)));
+        for size in [0, 1, 3, 960002] {
+            assert!(!valid(&wav(size)));
+        }
+        for i in 0..44 {
+            let mut b = wav(8);
+            b[i] ^= 1;
+            assert!(!valid(&b));
+        }
+        for data in ["", "***", "https://example.com", "AA=="] {
+            let mut a = audio_part(&wav(8));
+            a["input_audio"]["data"] = json!(data);
+            assert!(request_with("x", "user", json!([a]))
+                .validate_content()
+                .is_err());
+        }
+        let mut a = audio_part(&wav(8));
+        a["input_audio"]["format"] = json!("mp3");
+        assert!(request_with("x", "user", json!([a]))
+            .validate_content()
+            .is_err());
+        a["input_audio"]["url"] = json!("file:///local");
+        assert!(serde_json::from_value::<MessageContentPart>(a).is_err());
     }
 
     fn data_url(mime: &str, bytes: &[u8]) -> String {

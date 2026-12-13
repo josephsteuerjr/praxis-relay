@@ -487,6 +487,7 @@ function saveSetting(path, value) {
 function commitInput(input) {
   if (!input.dataset.setting || !state) return;
   clearTimeout(inputTimers.get(input));
+  inputTimers.delete(input);
   if (input.checkValidity && !input.checkValidity()) {
     input.reportValidity();
     return;
@@ -595,9 +596,51 @@ document.addEventListener("keydown", (event) => {
     windowAction("quit");
   }
 });
+const updateStatus = $("update-status");
+const checkUpdate = $("check-update"), installUpdate = $("install-update");
+let offeredVersion = null, updating = false, firstRender = true;
+async function updateRelay(install) {
+  if (updating || (install && !offeredVersion)) return;
+  if (busy || settingsPending || state?.login?.pending || inputTimers.size) {
+    updateStatus.textContent = "Сначала завершите вход или сохранение настроек.";
+    return;
+  }
+  updating = true;
+  checkUpdate.disabled = installUpdate.disabled = true;
+  updateStatus.textContent = "Проверяю выпуск…";
+  try {
+    const result = await window.__TAURI__.core.invoke("relay_update", {
+      version: install ? offeredVersion : null,
+    });
+    offeredVersion = result.version || null;
+    updateStatus.textContent = result.message;
+    installUpdate.hidden = !offeredVersion;
+    if (offeredVersion) installUpdate.textContent = result.portable
+      ? "Установить и перезапустить" : "Скачать и открыть пакет";
+  } catch (error) {
+    updateStatus.textContent = "Не удалось обновить реле. " + String(error);
+  } finally {
+    updating = false;
+    checkUpdate.disabled = installUpdate.disabled = false;
+  }
+}
+checkUpdate.addEventListener("click", () => updateRelay(false));
+installUpdate.addEventListener("click", () => updateRelay(true));
+window.__TAURI__?.event?.listen("update-progress", ({ payload }) => {
+  updateStatus.textContent = payload;
+});
 async function refresh() {
   try {
     if (!busy && !settingsPending) render(await invoke("status"));
+    if (state && firstRender) {
+      firstRender = false;
+      const result = await invoke("update_ready");
+      if (typeof result === "string" && result) {
+        updateStatus.textContent = result;
+        if (result.startsWith("Установлена")) toast(result);
+        else notice(result);
+      }
+    }
     const interval = state?.settings.quota_refresh_seconds;
     if (
       interval &&

@@ -21,6 +21,7 @@ pub use core::config::auth_root;
 mod local_key;
 mod login;
 pub mod service;
+pub mod update;
 pub mod settings;
 
 use core::account_router::{AccountLease, AccountRouter};
@@ -538,8 +539,13 @@ async fn chat_completions_handler(
             }
             info!("✅ Chat completion stream started successfully");
             // Convert the response stream to SSE
-            let sse_stream = response_stream.map(|result| {
-                    match result {
+            let sse_stream = async_stream::stream! {
+                let mut events = response_stream;
+                while let Some(result) = events.next().await {
+                    let complete = result.as_ref().is_ok_and(|event|
+                        event.relay_terminal.is_none() && event.choices.iter().any(|choice|
+                            matches!(choice.finish_reason.as_deref(), Some("stop" | "tool_calls"))));
+                    yield match result {
                         Ok(event) => {
                             let json = serde_json::to_string(&event).unwrap_or_else(|e| {
                                 error!("Failed to serialize event: {}", e);
@@ -558,8 +564,13 @@ async fn chat_completions_handler(
                             })).unwrap_or_else(|_| r#"{"error":{"message":"Failed to format error","type":"format_error","code":"format_error"}}"#.to_string());
                             Ok::<Event, Box<dyn std::error::Error + Send + Sync>>(Event::default().data(error_json))
                         }
+                    };
+                    if complete {
+                        yield Ok(Event::default().data("[DONE]"));
+                        break;
                     }
-                });
+                }
+            };
 
             Ok(axum::response::Sse::new(sse_stream).into_response())
         }
@@ -657,7 +668,7 @@ mod tests {
             if edit {
                 payload["images"] = json!([{"file_id":"file-fixture"}]);
             }
-            let mut builder = axum::http::Request::builder()
+            let builder = axum::http::Request::builder()
                 .method("POST")
                 .uri(uri)
                 .header("content-type", "application/json")

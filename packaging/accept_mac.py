@@ -8,6 +8,9 @@ parser.add_argument('--out',type=Path,required=True)
 args=parser.parse_args();args.app=args.app.resolve();args.out=args.out.resolve();args.out.mkdir(parents=True,exist_ok=True)
 identifier=json.loads((Path(__file__).parent.parent/'desktop/tauri.conf.json').read_text())['identifier']
 desktop=args.app/'Contents/MacOS/praxis-relay-desktop';headless=args.app/'Contents/MacOS/praxis-relay-headless'
+guide=args.app/'Contents/Resources/docs/AGENT-GUIDE.md'
+assert guide.read_bytes()==(Path(__file__).resolve().parents[1]/'AGENT-GUIDE.md').read_bytes()
+print("Verified AGENT-GUIDE.md in app",args.app,flush=True)
 ocr=args.out/'recognize'
 subprocess.run(['swiftc',str(Path(__file__).with_name('ocr.swift')),'-o',str(ocr)],check=True)
 quitter=args.out/'quit-application'

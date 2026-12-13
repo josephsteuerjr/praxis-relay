@@ -55,6 +55,8 @@ pub struct Relay {
     events: Arc<Mutex<VecDeque<Value>>>,
     settings: Mutex<Settings>,
     _lock: fs::File,
+    _lease: Option<fs::File>,
+    draining: std::sync::atomic::AtomicBool,
 }
 
 fn descriptor(root: &Path) -> PathBuf {
@@ -76,6 +78,7 @@ fn private_json(path: &Path, value: &impl Serialize) -> Result<()> {
 
 impl Relay {
     pub async fn new() -> Result<Arc<Self>> {
+        let lease = crate::update::running_lease()?;
         let config = Arc::new(Config::load()?);
         fs::create_dir_all(&config.codex_home)
             .context("Relay data directory is not writable; set RELAY_AUTH_DIR")?;
@@ -117,6 +120,8 @@ impl Relay {
             events: Arc::new(Mutex::new(VecDeque::new())),
             settings: Mutex::new(settings),
             _lock: lock,
+            _lease: lease,
+            draining: false.into(),
         }))
     }
 
@@ -129,6 +134,9 @@ impl Relay {
     pub fn start(self: &Arc<Self>) -> futures_util::future::BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let mut running = self.running.lock().await;
+            if self.draining.load(std::sync::atomic::Ordering::Acquire) {
+                bail!("Устанавливается обновление");
+            }
             if running
                 .as_ref()
                 .is_some_and(|server| !server.task.is_finished())
@@ -171,6 +179,47 @@ impl Relay {
             self.event(format!("API started on 127.0.0.1:{port}")).await;
             Ok(())
         })
+    }
+
+    // Unlike a manual stop, an update must wait for every response body,
+    // including slow SSE streams. Do not hold the mutex needed by control clients.
+    pub async fn drain_for_update(&self) -> Result<bool> {
+        if self.login_state.lock().await.pending {
+            bail!("Сначала завершите вход");
+        }
+        let server = {
+            let mut running = self.running.lock().await;
+            if self
+                .draining
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                bail!("Обновление уже запущено");
+            }
+            running.take()
+        };
+        let Some(server) = server else {
+            return Ok(false);
+        };
+        let _ = server.shutdown.send(());
+        let _ = server.task.await;
+        let path = descriptor(&self.state.config.codex_home);
+        if fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<ControlAddress>(&b).ok())
+            .is_some_and(|a| a.token == server.address.token)
+        {
+            let _ = fs::remove_file(path);
+        }
+        Ok(true)
+    }
+
+    pub async fn cancel_update(self: &Arc<Self>, start: bool) -> Result<()> {
+        self.draining
+            .store(false, std::sync::atomic::Ordering::Release);
+        if start {
+            self.start().await?;
+        }
+        Ok(())
     }
 
     pub async fn stop(&self) -> Result<()> {
@@ -540,6 +589,8 @@ mod tests {
         });
         let lock = fs::File::create(root.join("lock")).unwrap();
         Arc::new(Relay {
+            _lease: None,
+            draining: false.into(),
             state: AppState {
                 api_key: Some(Arc::from("test-relay-client-key")),
                 config,
@@ -558,6 +609,40 @@ mod tests {
             }),
             _lock: lock,
         })
+    }
+
+    #[tokio::test]
+    async fn update_drains_a_pending_request_before_replacing_the_server() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let root = tempfile::tempdir().unwrap();
+        let relay = isolated(root.path(), 0).await;
+        relay.start().await.unwrap();
+        let port = relay.status().await.unwrap()["port"].as_u64().unwrap() as u16;
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let headers="POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n";
+        stream.write_all(headers.as_bytes()).await.unwrap();
+        let mut buf = [0; 512];
+        let n = stream.read(&mut buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).contains("100 Continue"));
+        let drain = tokio::spawn({
+            let relay = relay.clone();
+            async move { relay.drain_for_update().await }
+        });
+        while !relay.draining.load(std::sync::atomic::Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+        assert!(relay.start().await.is_err());
+        assert!(!drain.is_finished());
+        stream.write_all(b"{}").await.unwrap();
+        let mut rest = Vec::new();
+        stream.read_to_end(&mut rest).await.unwrap();
+        assert!(String::from_utf8_lossy(&rest).contains("401 Unauthorized"));
+        assert!(drain.await.unwrap().unwrap());
+        relay.cancel_update(true).await.unwrap();
+        assert!(relay.status().await.unwrap()["running"].as_bool().unwrap());
+        relay.stop().await.unwrap();
     }
 
     #[tokio::test]
@@ -1235,6 +1320,53 @@ pub async fn cli() -> Result<()> {
         .try_init();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut action = args.first().map(String::as_str).unwrap_or("serve");
+    match action {
+        "update-check" | "update" if args.len() == 1 => {
+            return crate::update::cli(action == "update").await
+        }
+        "--apply-desktop" if args.len() == 3 && matches!(args[2].as_str(), "start" | "idle") => {
+            return crate::update::apply_desktop(&args[1], args[2] == "start")
+        }
+        "--update-probe" if args.len() == 2 => {
+            anyhow::ensure!(args[1] == env!("CARGO_PKG_VERSION"), "Version mismatch");
+            // Boot the public router with a fresh, empty account store. No login,
+            // profile writes, paid requests, or upstream version discovery.
+            let temp = tempfile::tempdir()?;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let client = reqwest::Client::builder().no_proxy().build()?;
+            let state = AppState {
+                api_key: Some(Arc::from(uuid::Uuid::new_v4().to_string())),
+                config: Arc::new(Config {
+                    codex_home: temp.path().into(),
+                    chatgpt_base_url: String::new(),
+                    model: String::new(),
+                    user_instructions: None,
+                    reasoning_effort: None,
+                    instructions_mode: None,
+                    parallel_tool_calls: true,
+                }),
+                client: client.clone(),
+                catalog: ModelCatalog::from_env(),
+                limits: LimitsCache::default(),
+                accounts: AccountRouter::open(temp.path()).await?,
+            };
+            let task = tokio::spawn(async move { axum::serve(listener, app_router(state)).await });
+            let value: Value = client
+                .get(format!("http://{addr}/health"))
+                .send()
+                .await?
+                .json()
+                .await?;
+            task.abort();
+            anyhow::ensure!(
+                value["version"] == args[1] && value["status"] == "healthy",
+                "Health check failed"
+            );
+            return Ok(());
+        }
+        _ => (),
+    }
     if action == "login" {
         for arg in args.iter().skip(1) {
             if !matches!(arg.as_str(), "primary" | "secondary" | "--device-auth") {
@@ -1253,7 +1385,7 @@ pub async fn cli() -> Result<()> {
         return Ok(());
     }
     if matches!(action, "help" | "--help" | "-h") {
-        println!("Praxis Relay {}\nHeadless: serve [--headless]\nControls: status | login [primary|secondary] [--device-auth] | cancel_login | logout primary|secondary|all | switch primary|secondary | limits primary|secondary | models | stop\nSettings: configure <patch.json> (works offline and against a running process)\nConfig: RELAY_AUTH_DIR, RELAY_PORT, RELAY_API_KEY, RELAY_PYTHON, RELAY_CODEX_VERSION\nNative desktop: praxis-relay-desktop",env!("CARGO_PKG_VERSION"));
+        println!("Praxis Relay {}\nHeadless: serve [--headless]\nUpdates: update-check | update (stop portable instances first)\nControls: status | login [primary|secondary] [--device-auth] | cancel_login | logout primary|secondary|all | switch primary|secondary | limits primary|secondary | models | stop\nSettings: configure <patch.json> (works offline and against a running process)\nConfig: RELAY_AUTH_DIR, RELAY_PORT, RELAY_API_KEY, RELAY_PYTHON, RELAY_CODEX_VERSION\nNative desktop: praxis-relay-desktop",env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     if !matches!(

@@ -227,6 +227,7 @@ struct PersistentState {
 }
 
 impl AccountRouter {
+    #[cfg(test)]
     pub async fn load(auth_root: &Path) -> Result<Self> {
         let router = Self::open(auth_root).await?;
         router

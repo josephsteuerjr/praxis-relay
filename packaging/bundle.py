@@ -14,7 +14,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parent.parent
 VERSION = tomllib.loads((ROOT/'Cargo.toml').read_text(encoding='utf-8'))['package']['version']
 IDENTIFIER = json.loads((ROOT/'desktop/tauri.conf.json').read_text(encoding='utf-8'))['identifier']
-DOCS = ['README.md', 'ПАМЯТКА.md', 'LICENSE', 'LICENSE-APACHE', 'NOTICE', 'packaging/README.md']
+DOCS = ['README.md', 'ПАМЯТКА.md', 'AGENT-GUIDE.md', 'LICENSE', 'LICENSE-APACHE', 'NOTICE', 'packaging/README.md']
 
 def run(*args):
     return subprocess.check_output(list(map(str,args)), encoding='utf-8').strip()
@@ -48,6 +48,8 @@ def headless(binary, out, target, commit):
     archive=out/(stage.name+'.tar.gz')
     with tarfile.open(archive,'w:gz') as bundle:
         bundle.add(stage,arcname=stage.name)
+    with tarfile.open(archive, 'r:gz') as f:
+        assert f.extractfile(stage.name + '/AGENT-GUIDE.md').read()==(ROOT/'AGENT-GUIDE.md').read_bytes()
     return archive
 
 def linux(args):
@@ -70,7 +72,7 @@ def linux(args):
     manifest.write_text(json.dumps(value,indent=2,ensure_ascii=False)+'\n',encoding='utf-8')
     if args.format in ('deb','both'):
         control=stage/'DEBIAN/control';control.parent.mkdir(exist_ok=True)
-        control.write_text(f'Package: praxis-relay\nVersion: {VERSION}\nSection: devel\nPriority: optional\nArchitecture: amd64\nMaintainer: Yegor Kosyrev <y.kosyrev@mailfence.com>\nDepends: libc6 (>= 2.36), libgcc-s1, libstdc++6, libssl3, libgtk-3-0, libwebkit2gtk-4.1-0, libayatana-appindicator3-1, libglib2.0-bin, ca-certificates\nRecommends: python3 (>= 3.10), xdg-utils\nHomepage: https://github.com/josephsteuerjr/praxis-relay\nDescription: Local subscription API with native account controls\n Shared Rust headless service and frameless Tauri desktop.\nInstalled-Size: {sum(p.stat().st_size for p in stage.rglob("*") if p.is_file())//1024}\n',encoding='utf-8')
+        control.write_text(f'Package: praxis-relay\nVersion: {VERSION}\nSection: devel\nPriority: optional\nArchitecture: amd64\nMaintainer: Praxis Relay maintainers <noreply@github.com>\nDepends: libc6 (>= 2.36), libgcc-s1, libstdc++6, libssl3, libgtk-3-0, libwebkit2gtk-4.1-0, libayatana-appindicator3-1, libglib2.0-bin, ca-certificates\nRecommends: python3 (>= 3.10), xdg-utils\nHomepage: https://github.com/josephsteuerjr/praxis-relay\nDescription: Local subscription API with native account controls\n Shared Rust headless service and frameless Tauri desktop.\nInstalled-Size: {sum(p.stat().st_size for p in stage.rglob("*") if p.is_file())//1024}\n',encoding='utf-8')
         run('dpkg-deb','--root-owner-group','--build',stage,out/f'praxis-relay_{VERSION}_amd64.deb')
     if args.format in ('rpm','both'):
         top=out/'rpmbuild'
@@ -156,6 +158,8 @@ def mac(args):
                 assert library.startswith(('/usr/lib/','/System/Library/')),library
     archive=out/f'praxis-relay-{VERSION}-macos-{arch}.zip'
     run('ditto','-c','-k','--sequesterRsrc','--keepParent',app,archive)
+    with zipfile.ZipFile(archive) as z:
+        assert z.read('praxis-relay.app/Contents/Resources/docs/AGENT-GUIDE.md')==(ROOT/'AGENT-GUIDE.md').read_bytes()
     image=out/'dmg-root';image.mkdir(exist_ok=True)
     run('ditto',app,image/app.name)
     copy(external_passport,image/external_passport.name)
