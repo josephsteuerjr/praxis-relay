@@ -43,9 +43,18 @@ with tempfile.TemporaryDirectory(prefix='relay-rendered-') as temporary:
    def rendered(name,label=None):
     target=args.out/name
     run('screencapture','-x',target)
-    text=json.loads(run(ocr,target));combined=''.join(text).replace(' ','')
+    # Both passes see only the actual screenshot. Keep the port and nonce
+    # checks exact, including when Vision drops a short label in accurate mode.
+    text=json.loads(run(ocr,target))
+    def matches():
+     readings=[s.replace(' ','') for s in text]
+     return (any('127.0.0.1' in s for s in readings)
+             and any(str(port) in s for s in readings)
+             and (label is None or any(label in s for s in readings)))
+    if not matches():
+     text.extend(json.loads(run(ocr,target,'fast')))
     (args.out/(name+'.ocr.json')).write_text(json.dumps(text,ensure_ascii=False,indent=2))
-    return '127.0.0.1' in combined and str(port) in combined and (label is None or label in combined)
+    return matches()
    wait_for(lambda:rendered('native-light.png'))
    check(True,'light WKWebView renders its actual API address, confirmed by native OCR')
    duplicate=subprocess.run([str(desktop)],env=env,stdout=log,stderr=log,timeout=20)

@@ -1,6 +1,6 @@
 # Praxis Relay
 
-This branch supports ten-minute audio, signed updates on demand and a
+Praxis Relay 1.3.1 supports ten-minute audio, signed updates on demand and a
 [client guide for agents](AGENT-GUIDE.md). The relay keeps the model catalog
 dynamic. `gpt-6.3-astra` is available when supported by the active account.
 The offline Codex protocol fallback is 0.177.4. Automatic version discovery and

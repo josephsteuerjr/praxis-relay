@@ -2,7 +2,8 @@ import Foundation
 import Vision
 
 let request = VNRecognizeTextRequest()
-request.recognitionLevel = .accurate
+// A second pass on the same screenshot can recover small numeric labels.
+request.recognitionLevel = CommandLine.arguments.dropFirst(2).first == "fast" ? .fast : .accurate
 request.usesLanguageCorrection = false
 request.recognitionLanguages = ["en-US"]
 let handler = VNImageRequestHandler(url: URL(fileURLWithPath: CommandLine.arguments[1]), options: [:])
