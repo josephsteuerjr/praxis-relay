@@ -59,6 +59,10 @@ A failed launch check restores the old files. To revert manually, quit the
 program and restore the corresponding `.relay-previous-*` files, or reinstall
 the previous native package. Keep the profile and user files in place.
 
+For independent verification, the Ed25519 public key (raw, Base64) is
+`UKnzWbyUmobt+3oXBAd3K1MNQqq2qf4605cASHeLtAs=`. The 64-byte detached
+signature covers the exact bytes of UPDATE.json, including the final newline.
+
 ## Desktop
 
 Run `praxis-relay-desktop.exe`. The Russian interface provides two account slots,
