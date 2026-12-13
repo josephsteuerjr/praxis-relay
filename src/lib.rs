@@ -162,6 +162,11 @@ async fn health_handler(State(state): State<AppState>) -> Json<serde_json::Value
             "active_slot": state.accounts.active_slot().await,
             "configured_slots": state.accounts.account_count(),
         },
+        "chat_limits": {
+            "max_request_bytes": MAX_CHAT_REQUEST_BYTES,
+            "max_audio_seconds": core::models::MAX_AUDIO_SECONDS,
+            "max_image_parts": core::models::MAX_IMAGE_PARTS_PER_REQUEST,
+        },
         "model_catalog": state.catalog.status().await,
         "codex_client_version": chat_completions::codex_cli_version(),
         "upstream_protocol_version": chat_completions::codex_cli_version(),

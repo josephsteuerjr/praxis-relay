@@ -812,3 +812,141 @@ async fn astra_media_parallel_calls_and_terminal_contract_through_both_http_mode
     upstream_task.abort();
     chat_completions::set_test_upstream_url(None);
 }
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)]
+async fn ten_minute_audio_and_video_share_the_chat_body_limit() {
+    const SAMPLES: usize = 600 * 16_000;
+    const BODY: usize = 32 * 1024 * 1024;
+    let _guard = chat_completions::test_lever_guard();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let count = hits.clone();
+    let upstream = Router::new()
+        .fallback(post(move |Json(p): Json<Value>| {
+            let count = count.clone();
+            async move {
+                let index = count.fetch_add(1, Ordering::SeqCst);
+                let parts = p["input"].as_array().unwrap().last().unwrap()["content"]
+                    .as_array()
+                    .unwrap();
+                let types: Vec<_> = parts.iter().map(|x| x["type"].as_str().unwrap()).collect();
+                match index {
+                    0 => assert_eq!(types, ["input_text", "input_audio"]),
+                    1 => assert_eq!(
+                        types,
+                        [
+                            "input_text",
+                            "input_image",
+                            "input_text",
+                            "input_image",
+                            "input_audio"
+                        ]
+                    ),
+                    _ => panic!("invalid input reached the provider"),
+                }
+                let data = parts.last().unwrap()["audio_url"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("data:audio/wav;base64,")
+                    .unwrap();
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .unwrap();
+                assert_eq!(decoded.len(), 44 + 2 * SAMPLES);
+                assert_eq!(&decoded[decoded.len() - 2..], &[0x34, 0x12]);
+                (
+                    [("content-type", "text/event-stream")],
+                    sse(vec![message("ok"), completed(true)]),
+                )
+            }
+        }))
+        .layer(DefaultBodyLimit::max(BODY));
+    let (upstream_url, upstream_task) = serve(upstream).await;
+    chat_completions::set_test_upstream_url(Some(format!("{upstream_url}/responses")));
+    let root = tempfile::tempdir().unwrap();
+    account(root.path());
+    let accounts = AccountRouter::load(root.path()).await.unwrap();
+    let (url, relay_task) = serve(app_router(state(root.path(), accounts))).await;
+    let client = reqwest::Client::new();
+    let health: Value = client
+        .get(format!("{url}/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        health["chat_limits"],
+        json!({"max_request_bytes":BODY,"max_audio_seconds":600,"max_image_parts":20})
+    );
+
+    for (video, extra_sample, extra_byte, status) in [
+        (false, false, false, 200),
+        (true, false, false, 200),
+        (false, true, false, 400),
+        (true, true, false, 400),
+        (true, false, true, 413),
+    ] {
+        let mut content = vec![json!({"type":"text","text":"0 s"})];
+        if video {
+            content.extend([
+                json!({"type":"image_url","image_url":{"url":"https://example.test/first.jpg"}}),
+                json!({"type":"text","text":"599 s"}),
+                json!({"type":"image_url","image_url":{"url":"https://example.test/last.jpg"}}),
+            ]);
+        }
+        let mut wav = core::models::test_wav(2 * (SAMPLES + usize::from(extra_sample)));
+        wav[44 + 2 * SAMPLES - 2..44 + 2 * SAMPLES].copy_from_slice(&[0x34, 0x12]);
+        let mut audio = json!({"type":"input_audio","input_audio":{"format":"wav"}});
+        audio["input_audio"]["data"] =
+            Value::String(base64::engine::general_purpose::STANDARD.encode(wav));
+        content.push(audio);
+        let mut request =
+            json!({"model":"gpt-6.3-astra","stream":video,"messages":[{"role":"user"}]});
+        request["messages"][0]["content"] = Value::Array(content);
+        let mut bytes = serde_json::to_vec(&request).unwrap();
+        drop(request);
+        if video && !extra_sample {
+            // Trailing JSON whitespace counts, too. The decoded WAV stays identical.
+            assert!(bytes.len() < BODY);
+            bytes.resize(BODY + usize::from(extra_byte), b' ');
+        }
+        let path = if video {
+            "/v1/chat/completions"
+        } else {
+            "/chat/completions"
+        };
+        let response = client
+            .post(format!("{url}{path}"))
+            .header("content-type", "application/json")
+            .body(bytes)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), status);
+        let raw = response.text().await.unwrap();
+        match status {
+            200 if video => {
+                assert_eq!(raw.matches("data: [DONE]").count(), 1);
+                assert_eq!(raw.matches("\"finish_reason\":\"stop\"").count(), 1);
+                assert!(raw.contains("\"total_tokens\":20"));
+            }
+            200 => {
+                let answer: Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(answer["choices"][0]["message"]["content"], "ok");
+                assert_eq!(answer["usage"]["total_tokens"], 20);
+            }
+            400 => {
+                assert!(raw.contains("invalid_message_content"));
+                assert!(raw.contains("600 seconds"));
+            }
+            413 => assert!(raw.contains("request_too_large")),
+            _ => unreachable!(),
+        }
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    relay_task.abort();
+    upstream_task.abort();
+    chat_completions::set_test_upstream_url(None);
+}

@@ -1,6 +1,6 @@
 # Praxis Relay
 
-Version 1.3.0 adds signed, user-initiated updates, short WAV inputs and a
+This branch supports ten-minute audio, signed updates on demand and a
 [client guide for agents](AGENT-GUIDE.md). The relay keeps the model catalog
 dynamic. `gpt-6.3-astra` is available when supported by the active account.
 The offline Codex protocol fallback is 0.177.4. Automatic version discovery and
@@ -164,9 +164,22 @@ The listener always binds to loopback; do not share the key or data directory.
   on the wire. Validate uniqueness in the client before executing a function.
   SSE sends one final choice followed by `[DONE]` only on successful completion.
   A partial tool call or text without that terminal cannot authorize execution.
-  One `input_audio` user part may carry a canonical mono PCM16 16 kHz WAV up
-  to 30 seconds. Supply video as ordered frames and optional matching sound.
-  There is no MP4 upload or speech synthesis endpoint.
+  Send at most one `input_audio` part per request, in a user message.
+  Supply standard Base64 of a canonical mono PCM16 16 kHz WAV, up to 600
+  seconds inclusive (9,600,000 samples). This applies to audio alone and to
+  the soundtrack sent with ordered video frames. Supply up to 20 image parts
+  across the whole request. There is no MP4 upload or speech synthesis endpoint.
+
+  Check `GET /health` for `chat_limits.max_audio_seconds`, `max_request_bytes`
+  and `max_image_parts`. The published 1.3.0 build has no `chat_limits` and
+  accepts only 30 seconds. Model support depends on the selected account.
+  A ten-minute WAV takes 25,600,060 bytes in Base64. The entire UTF-8 JSON
+  body, including text, frames, history and tools, must fit in 32 MiB
+  (33,554,432 bytes). Send fewer or smaller frames or split the time interval
+  if necessary. Extra audio samples return HTTP 400, an oversized body 413.
+  Long replies can take over a minute to start. The client examples allow
+  300 seconds per blocking socket operation for both JSON and SSE.
+
   Optional `cache_control` metadata on content blocks and tool declarations is
   accepted and ignored for compatible clients such as Ouroboros. These hints do
   not enable Anthropic cache/TTL semantics on the Codex subscription route;

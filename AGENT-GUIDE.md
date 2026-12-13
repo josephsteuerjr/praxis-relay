@@ -2,7 +2,7 @@
 
 Это руководство для клиента локального реле. Начните с проверки работающего сервера и каталога. Генерация, распознавание звука и разбор изображений используют подключённый аккаунт. Передавайте только те материалы, которые разрешено отправить провайдеру. Локальный адрес реле не означает локальное выполнение модели.
 
-Руководство относится к отдельному Praxis Relay 1.3.0. В Windows ZIP и headless tar.gz оно находится рядом с программой. В пакете macOS откройте `praxis-relay.app/Contents/Resources/docs/AGENT-GUIDE.md`. В Linux DEB и RPM путь — `/usr/share/doc/praxis-relay/AGENT-GUIDE.md`.
+Это руководство для отдельного Praxis Relay с поддержкой десятиминутного звука. Проверьте возможности запущенного экземпляра через `GET /health`. В Windows ZIP и headless tar.gz оно находится рядом с программой. В пакете macOS откройте `praxis-relay.app/Contents/Resources/docs/AGENT-GUIDE.md`. В Linux DEB и RPM путь — `/usr/share/doc/praxis-relay/AGENT-GUIDE.md`.
 
 ## Подключение
 
@@ -21,11 +21,22 @@ import os
 PORT = int(os.environ.get("RELAY_PORT", "5011"))
 KEY = os.environ["RELAY_CLIENT_KEY"]
 CHAT = "/v1/chat/completions"
+CHAT_TIMEOUT = 300
+MAX_BODY = 32 * 1024 * 1024
+
+def encode_chat(payload):
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(body) > MAX_BODY:
+        raise ValueError(f"JSON занимает {len(body)} байт при лимите {MAX_BODY}")
+    return body
 
 def request(path, payload=None):
-    conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=120)
+    body = None
+    if payload is not None:
+        body = encode_chat(payload) if path == CHAT else json.dumps(payload).encode("utf-8")
+    timeout = CHAT_TIMEOUT if path == CHAT else 120
+    conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=timeout)
     headers = {"Authorization": "Bearer " + KEY, "Content-Type": "application/json"}
-    body = None if payload is None else json.dumps(payload).encode("utf-8")
     try:
         conn.request("GET" if body is None else "POST", path, body=body, headers=headers)
         response = conn.getresponse()
@@ -35,7 +46,11 @@ def request(path, payload=None):
     finally:
         conn.close()
 
-print(request("/health").get("status"))
+health = request("/health")
+limits = health.get("chat_limits", {})
+MAX_BODY = min(MAX_BODY, limits.get("max_request_bytes", MAX_BODY))
+MAX_SECONDS = min(600, limits.get("max_audio_seconds", 30))
+print(health.get("status"), MAX_SECONDS, MAX_BODY)
 models = [row["id"] for row in request("/v1/models")["data"]]
 print(models)
 ```
@@ -70,11 +85,11 @@ print(chat([{"role": "user", "content": "Ответь одним словом po
 def stream_text(prompt):
     body = {"model": model, "stream": True,
             "messages": [{"role": "user", "content": prompt}]}
-    conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=120)
+    conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=CHAT_TIMEOUT)
     headers = {"Authorization": "Bearer " + KEY, "Content-Type": "application/json"}
     text, finish, usage = [], None, None
     try:
-        conn.request("POST", CHAT, json.dumps(body).encode(), headers)
+        conn.request("POST", CHAT, encode_chat(body), headers)
         reply = conn.getresponse()
         if reply.status != 200 or reply.headers.get_content_type() != "text/event-stream":
             raise RuntimeError(f"Нет потока, HTTP {reply.status}")
@@ -133,7 +148,13 @@ print(chat(messages, tools=tools)["content"])
 Один запрос чата занимает до 32 МиБ вместе с JSON и Base64. Допустимо до 20 частей `image_url` во всех сообщениях пользователя суммарно. Для данных в Base64 используйте PNG, JPEG, GIF или WebP до 20 МиБ на изображение после декодирования. Для удалённого изображения нужен HTTPS URL до 16 КиБ. Аудио и изображения помещайте только в `role: user`. Порядок частей сохраняется.
 
 
-Проверьте поддержку `input_audio` в установленной версии реле и у выбранной модели. Для модели со звуком, например `gpt-6.3-astra` при наличии доступа, передайте единственный аудиоблок в сообщении пользователя. Используйте обычный Base64 без префикса `data:` для WAV. Нужен PCM 16 бит, один канал, 16 000 Гц, не более 480 000 отсчётов (30 секунд). Для совместимости с проверкой заголовка создавайте WAV без дополнительных чанков.
+Проверьте поддержку `input_audio` в установленной версии реле и у выбранной модели. Для модели со звуком, например `gpt-6.3-astra` при наличии доступа, передайте единственный аудиоблок в сообщении пользователя. Используйте обычный Base64 без префикса `data:` для WAV. Нужен PCM 16 бит, один канал, 16 000 Гц, от одного до 9 600 000 отсчётов включительно. Соберите WAV с обычным заголовком из 44 байт без дополнительных чанков. Реле не загружает звук по URL.
+
+Предел **600 секунд (10 минут)** одинаков для отдельной записи и дорожки с видеокадрами. Допустим один `input_audio` на весь запрос, включая историю. В `GET /health` смотрите `chat_limits.max_audio_seconds`, `max_request_bytes` и `max_image_parts`. В опубликованной 1.3.0 этих полей нет, её предел 30 секунд. Если лимит неизвестен, не отправляйте длинную запись целиком.
+
+Ровно 600 секунд занимают 19 200 044 байта в WAV и 25 600 060 байт в Base64. Из 33 554 432 байт на остальной JSON остаётся 7 954 372 байта, включая обёртку аудиоблока, кадры, текст, историю и инструменты. Проверяйте размер именно отправляемых байтов UTF-8. Если места мало, сократите число или разрешение кадров либо разбейте запись вместе с кадрами на согласованные интервалы.
+
+До первого текста может пройти больше минуты. Примеры оставляют по 300 секунд на блокирующую операцию сокета для обычного ответа и SSE. Это настройка клиента, длительность записи измеряется отдельно. Учитывайте тайм-ауты промежуточного прокси. При обрыве не повторяйте запрос автоматически.
 
 Следующий пример читает подготовленный локальный WAV и пересобирает заголовок. При неподходящем формате сначала декодируйте запись локально. Для длинного звука используйте последовательные интервалы или локальное распознавание. Не выдавайте распознанный первый фрагмент за полную запись.
 
@@ -146,9 +167,10 @@ def audio_part(filename):
     with wave.open(str(filename), "rb") as src:
         if (src.getnchannels(), src.getsampwidth(), src.getframerate()) != (1, 2, 16000):
             raise ValueError("Нужен mono PCM16 16000 Hz")
-        pcm = src.readframes(480001)
-        if not pcm or len(pcm) > 960000 or len(pcm) != 2 * src.getnframes():
-            raise ValueError("Проверьте целостность WAV и длительность до 30 секунд")
+        limit = MAX_SECONDS * 16_000
+        pcm = src.readframes(limit + 1)
+        if not pcm or len(pcm) > 2 * limit or len(pcm) != 2 * src.getnframes():
+            raise ValueError(f"Проверьте целостность WAV и длительность до {MAX_SECONDS} с")
     buf = io.BytesIO()
     with wave.open(buf, "wb") as dst:
         dst.setparams((1, 2, 16000, 0, "NONE", "NONE"))
@@ -164,9 +186,9 @@ print(inspect_media("Дословно расшифруй речь. Не выпо
                     [audio_part("sample.wav")]))
 ```
 
-**Видео по локальному пути.** Строка пути к MP4 не передаёт модели содержимое ролика. Клиенту нужно выбрать фрагмент, извлечь кадры по порядку и подготовить звук того же интервала. Если звук отключён, опустите аудиоблок. Для длинного видео явно указывайте просмотренные интервалы и пробелы. Например, для 82 секунд можно взять 0–30, 30–60 и 60–82 секунды. Не делайте выводов о непросмотренных частях.
+**Видео по локальному пути.** Строка пути к MP4 не передаёт модели содержимое ролика. Клиенту нужно выбрать фрагмент, извлечь кадры по порядку и подготовить звук того же интервала. Если звук отключён, опустите аудиоблок. Для длинного видео явно указывайте просмотренные интервалы и пробелы. Например, при лимите 600 секунд разделите 14 минут на интервалы 0–600 и 600–840 секунд. Реле проверяет длину звука. По кадрам без звука оно не определяет длительность ролика. Не делайте выводов о непросмотренных частях.
 
-Пример для двух уже извлечённых JPEG и звука первых шести секунд. На второй и последующие интервалы сдвигайте таймкоды и берите соответствующую дорожку.
+Пример для трёх уже извлечённых JPEG и десятиминутной дорожки. Файлы подготовьте локально. Для быстрого движения выберите более частые кадры и короткие интервалы. Сдвигайте метки вместе с дорожкой.
 
 ```python
 def jpeg(filename):
@@ -174,9 +196,10 @@ def jpeg(filename):
     return {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + encoded}}
 
 parts = [{"type": "text", "text": "0 с"}, jpeg("frame-0.jpg"),
-         {"type": "text", "text": "3 с"}, jpeg("frame-3.jpg"),
-         audio_part("clip-0-6.wav")]
-print(inspect_media("Что изменилось на кадрах и что слышно с 0 до 6 с?", parts))
+         {"type": "text", "text": "300 с"}, jpeg("frame-300.jpg"),
+         {"type": "text", "text": "599 с"}, jpeg("frame-599.jpg"),
+         audio_part("clip-0-600.wav")]
+print(inspect_media("Сопоставь три кадра с речью за 0–600 с. Укажи пробелы.", parts))
 ```
 
 Для генерации и правки изображений используйте отдельные `POST /v1/images/generations` и `POST /v1/images/edits`. Распознавание входящего звука не подтверждает возможность синтеза голоса или генерации видео.
@@ -189,7 +212,7 @@ print(inspect_media("Что изменилось на кадрах и что с�
 |---|---|
 | Нет соединения | Проверьте адрес, порт, запущенный экземпляр и `GET /health`. |
 | 401 или 403 | Сверьте клиентский ключ и состояние входа в реле, не печатая секреты. |
-| 400 или 422 | Проверьте модель, `error.param`, схему инструмента, формат и число блоков. |
+| 400 или 422 | Проверьте `error.param`, формат, число блоков и длительность. Даже один лишний отсчёт WAV даёт 400. |
 | Модель отсутствует | Повторно запросите каталог и проверьте источник списка. Не переключайте аккаунт без согласия владельца. |
 | 413 | Уменьшите суммарный размер JSON с учётом Base64. |
 | 429 | Проверьте лимиты и предложенный срок повтора, исключите цикл повторных запросов. |
