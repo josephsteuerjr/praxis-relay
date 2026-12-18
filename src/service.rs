@@ -1240,7 +1240,10 @@ async fn control_request(
     slot: Option<String>,
     settings: Option<Value>,
 ) -> Result<Value> {
-    let response = reqwest::Client::new()
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?
         .post(format!("http://127.0.0.1:{}/_relay/control", address.port))
         .header("x-relay-control", &address.token)
         .json(&Command {
@@ -1310,6 +1313,20 @@ where
     }
 }
 
+pub(crate) async fn video_connection() -> Result<(u16, String)> {
+    if let Ok(key) = std::env::var("RELAY_CLIENT_KEY") {
+        let port = std::env::var("RELAY_PORT").unwrap_or_else(|_| "5011".into()).parse::<u16>()?;
+        anyhow::ensure!(port > 0 && !key.trim().is_empty(), "Invalid RELAY_PORT or RELAY_CLIENT_KEY");
+        return Ok((port, key));
+    }
+    let root = crate::core::config::auth_root()?;
+    let bytes = fs::read(descriptor(&root)).context("Start Relay in the desktop app or with serve first")?;
+    let address: ControlAddress = serde_json::from_slice(&bytes)?;
+    let status = control_request(&address, "status", None, None).await?;
+    anyhow::ensure!(status["running"] == true && status["port"] == address.port, "Relay is not active");
+    Ok((address.port, status["api_key"].as_str().context("Missing Relay client key")?.to_owned()))
+}
+
 pub async fn cli() -> Result<()> {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -1321,6 +1338,7 @@ pub async fn cli() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut action = args.first().map(String::as_str).unwrap_or("serve");
     match action {
+        "video-read" => return crate::video::run(&args[1..]).await,
         "update-check" | "update" if args.len() == 1 => {
             return crate::update::cli(action == "update").await
         }
@@ -1385,7 +1403,7 @@ pub async fn cli() -> Result<()> {
         return Ok(());
     }
     if matches!(action, "help" | "--help" | "-h") {
-        println!("Praxis Relay {}\nHeadless: serve [--headless]\nUpdates: update-check | update (stop portable instances first)\nControls: status | login [primary|secondary] [--device-auth] | cancel_login | logout primary|secondary|all | switch primary|secondary | limits primary|secondary | models | stop\nSettings: configure <patch.json> (works offline and against a running process)\nConfig: RELAY_AUTH_DIR, RELAY_PORT, RELAY_API_KEY, RELAY_PYTHON, RELAY_CODEX_VERSION\nNative desktop: praxis-relay-desktop",env!("CARGO_PKG_VERSION"));
+        println!("Praxis Relay {}\nHeadless: serve [--headless]\nVideo: video-read [--json] [--audio] [--model MODEL] FILE QUESTION\nUpdates: update-check | update (stop portable instances first)\nControls: status | login [primary|secondary] [--device-auth] | cancel_login | logout primary|secondary|all | switch primary|secondary | limits primary|secondary | models | stop\nSettings: configure <patch.json> (works offline and against a running process)\nConfig: RELAY_AUTH_DIR, RELAY_PORT, RELAY_API_KEY, RELAY_PYTHON, RELAY_CODEX_VERSION\nNative desktop: praxis-relay-desktop",env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     if !matches!(

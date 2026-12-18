@@ -1,6 +1,6 @@
 # Praxis Relay
 
-Praxis Relay 1.3.1 supports ten-minute audio, signed updates on demand and a
+Praxis Relay 1.4.0 adds model-directed video inspection alongside ten-minute audio, signed updates on demand and a
 [client guide for agents](AGENT-GUIDE.md). The relay keeps the model catalog
 dynamic. `gpt-6.3-astra` is available when supported by the active account.
 The offline Codex protocol fallback is 0.177.4. Automatic version discovery and
@@ -26,6 +26,29 @@ can require approval in Privacy & Security for an Internet download. The minimum
 macOS version is 13.3. The Linux desktop uses GTK 3 and WebKitGTK 4.1; DEB/RPM
 metadata installs the runtime dependencies. Debian 12 and Fedora 44 are the
 installed-package validation targets. A headless archive needs no display.
+
+## Inspect local video
+
+Start the desktop API or run `praxis-relay-headless serve`. Install FFmpeg and
+ffprobe on PATH for this optional command. In a second terminal, run:
+
+```text
+praxis-relay-headless video-read clip.mp4 "What changes between the two jumps?"
+praxis-relay-headless video-read --json --audio demo.mp4 "When does the click happen?"
+```
+
+The CLI sends up to four overview frames to `gpt-6.3-astra`. The model can
+call the client function `video_read` to choose a shorter interval, frame
+rate and width. The client decodes that interval locally and sends up to 16
+timestamped JPEGs. The server never opens a path supplied in a chat request.
+`--audio` includes the first soundtrack (up to 600 seconds) in each request.
+Only process trusted files you may share with the provider. Repeated requests
+consume subscription quota. The original video file stays on your machine.
+
+Use `--json` to inspect `answer`, `video`, `reads` and per-request `usage`.
+An empty `reads` means the model only saw the overview. Select a different
+vision and tool capable model with `--model ID`. See the
+[agent guide](AGENT-GUIDE.md) for limits and platform paths.
 
 ## Updating
 

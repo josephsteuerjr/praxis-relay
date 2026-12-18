@@ -1,0 +1,72 @@
+"""Offline video-read acceptance with real FFmpeg and a loopback chat fixture."""
+import base64
+import http.server
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import wave
+import io
+
+binary=Path(sys.argv[1]).resolve()
+assert binary.is_file()
+calls=[]
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self,*args): pass
+    def do_POST(self):
+        assert self.path=='/v1/chat/completions'
+        assert self.headers['Authorization']=='Bearer local-test'
+        data=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        calls.append(data)
+        index=len(calls)
+        if index<3:
+            args=dict(video_id='clip',start_seconds=0.5 if index==1 else 0.75,end_seconds=1.125 if index==1 else 1,fps=24,width=320)
+            call=dict(id=f'call_{index}',type='function',function=dict(name='video_read',arguments=json.dumps(args)))
+            msg=dict(role='assistant',content=None,tool_calls=[call])
+        else:
+            msg=dict(role='assistant',content='checked')
+        b=json.dumps(dict(model=data['model'],choices=[dict(message=msg,finish_reason='stop' if index==3 else 'tool_calls')])).encode()
+        self.send_response(200)
+        self.send_header('Content-Type','application/json')
+        self.send_header('Content-Length',str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127.0.0.1',0),Handler) as server:
+    root=Path(tmp)
+    threading.Thread(target=server.serve_forever,daemon=True).start()
+    env=dict(os.environ,RELAY_CLIENT_KEY='local-test',RELAY_PORT=str(server.server_port),RELAY_AUTH_DIR=str(root/'unused'))
+    video=root/'my clip 42.mp4'
+    subprocess.run(['ffmpeg','-v','error','-nostdin','-f','lavfi','-i','testsrc2=size=320x192:rate=24:duration=2','-f','lavfi','-i','sine=frequency=660:duration=2','-c:v','mpeg4','-c:a','aac',video],check=True,timeout=30)
+    try:
+        for audio in (False,True):
+            calls.clear()
+            proc=subprocess.run([binary,'video-read','--json',*(['--audio'] if audio else []),video,'What happened?'],env=env,capture_output=True,timeout=75)
+            assert proc.returncode==0,proc.stderr
+            out=json.loads(proc.stdout)
+            assert out['answer']=='checked' and out['video']['overview_seconds']==[0,0.5,1,1.5],out
+            assert len(calls)==3 and len(out['reads'])==2
+            for rec,first,last in zip(out['reads'],(12,18),(27,24)):
+                pts=rec['timestamps_seconds']
+                assert len(pts)==last-first and all(abs(t-i/24)<1e-6 for i,t in enumerate(pts,first)),pts
+            for i,req in enumerate(calls):
+                assert 'my clip' not in json.dumps(req) and req['model']=='gpt-6.3-astra'
+                tool,=req['tools']
+                assert tool['type']=='function' and tool['function']['name']=='video_read'
+                parts=[p for m in req['messages'] if m['role']=='user' for p in m['content']]
+                images=[p['image_url']['url'] for p in parts if p['type']=='image_url']
+                assert len(images)==[4,19,10][i] and all(v.startswith('data:image/jpeg;base64,') for v in images)
+                sound=[p['input_audio'] for p in parts if p['type']=='input_audio']
+                assert len(sound)==int(audio)
+                if audio:
+                    raw=base64.b64decode(sound[0]['data'])
+                    with wave.open(io.BytesIO(raw)) as wav:
+                        assert wav.getparams()[:3]==(1,2,16000) and 31500<=wav.getnframes()<=33000
+                assert [m['tool_call_id'] for m in req['messages'] if m['role']=='tool']==[f'call_{k+1}' for k in range(i)]
+            assert not (root/'unused').exists()
+            print('PASS video-read, audio',audio,flush=True)
+    finally:
+        server.shutdown()

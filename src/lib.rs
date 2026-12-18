@@ -19,6 +19,7 @@ mod chat_response_tests;
 mod core;
 pub use core::config::auth_root;
 mod local_key;
+mod video;
 mod login;
 pub mod service;
 pub mod update;
