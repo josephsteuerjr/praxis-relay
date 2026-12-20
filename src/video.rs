@@ -126,31 +126,29 @@ fn seconds(value: &Value) -> Option<f64> {
 /// rather than a fallback.
 ///
 /// The first video stream must also be a moving picture. An audio file's cover
-/// art is a one-frame video stream with a `0/0` frame rate; treated as a clip it
-/// handed the model that one picture under a five-second heading.
+/// art (M4A/MP4 attached picture) is the one video stream, one frame with a
+/// `0/0` frame rate; treated as a clip it handed the model that single picture
+/// under the container's heading. The relay keeps asking for `v:0`: `V:0` was
+/// measured and does not tell a cover from a clip inside Matroska either, so it
+/// would promise what it cannot keep.
 fn video_facts(probe: &Value) -> Option<(f64, Option<f64>, (u64, u64))> {
     let stream = probe["streams"][0].as_object()?;
     let width = stream.get("width")?.as_u64()?;
     let height = stream.get("height")?.as_u64()?;
-    // 0/0 is the only frame rate ffprobe reports for a still picture; a moving
-    // stream may carry a still first frame but never a 0/0 rate.
-    let still = stream
-        .get("avg_frame_rate")
-        .and_then(Value::as_str)
-        .is_some_and(|rate| rate.trim() == "0/0");
-    if still {
+    let average = stream.get("avg_frame_rate").and_then(Value::as_str);
+    // `0/0` is the frame rate ffprobe reports for a still picture; a moving
+    // stream may hold a still first frame but never reports `0/0`.
+    if average.is_some_and(|rate| rate.trim() == "0/0") {
         return None;
     }
-    let rate = stream
-        .get("avg_frame_rate")
-        .and_then(Value::as_str)
+    let rate = average
         .and_then(|s| s.split_once('/'))
         .and_then(|(a, b)| {
             let fps = a.parse::<f64>().ok()? / b.parse::<f64>().ok()?;
             (fps.is_finite() && fps > 0.).then_some(fps)
         });
     let duration = seconds(&probe["format"]["duration"])
-        .or_else(|| seconds(&stream["duration"]))?;
+        .or_else(|| stream.get("duration").and_then(seconds))?;
     Some((duration, rate, (width, height)))
 }
 
@@ -671,6 +669,20 @@ mod tests {
             "format": {"start_time": "0.000000", "duration": "5.000000"}
         });
         assert!(video_facts(&probe).is_none());
+    }
+
+    /// A clip that merely holds one still picture for four seconds is a real
+    /// clip (it has a frame rate): the cover check must not refuse it.
+    #[test]
+    fn a_still_clip_with_a_frame_rate_stays_a_clip() {
+        let probe = json!({
+            "streams": [{"index": 0, "codec_name": "h264", "width": 320, "height": 192,
+                         "avg_frame_rate": "5/1", "start_time": "0.000000",
+                         "duration": "4.000000", "nb_frames": "20"}],
+            "format": {"start_time": "0.000000", "duration": "4.000000"}
+        });
+        let (duration, rate, _) = video_facts(&probe).unwrap();
+        assert_eq!((duration, rate), (4.0, Some(5.0)));
     }
 
     /// No container figure and no stream figure: unknown, never a guess.
