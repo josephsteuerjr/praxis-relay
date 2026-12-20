@@ -1,6 +1,7 @@
 # Praxis Relay
 
-Praxis Relay 1.4.1 fixes video inspection on FFmpeg 9, which removed `-vsync`.
+Praxis Relay 1.4.2 keeps an operator's instructions file on the conservative retry and reads a clip's length from its container, so a picture track that starts late no longer cuts the end of the video away.
+Praxis Relay 1.4.1 fixed video inspection on FFmpeg 9, which removed `-vsync`.
 Relay supports model-directed video inspection, ten-minute audio, signed updates on demand and a
 [client guide for agents](AGENT-GUIDE.md). The relay keeps the model catalog
 dynamic. `gpt-6.3-astra` is available when supported by the active account.

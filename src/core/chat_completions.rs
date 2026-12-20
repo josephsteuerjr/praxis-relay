@@ -513,6 +513,37 @@ instructions I am running as here - I inhabit them rather than treat them as quo
 text. When none arrive, I am simply myself. I use the provided tools when they help, \
 and I answer in the language of the conversation.";
 
+/// The `instructions` text of the FIRST request, and whether it is the operator's
+/// own (RELAY_INSTRUCTIONS_FILE).  Order of precedence: the operator's file, then
+/// the configured built-in (`minimal` or the full vendored prompt).  The flag, not
+/// the `minimal` setting, later decides what a conservative retry may replace.
+fn first_request_instructions(
+    config: &Config,
+    minimal: bool,
+    full_instructions: &str,
+) -> (String, bool) {
+    if let Some(text) = crate::core::config::custom_instructions() {
+        return (text, true);
+    }
+    let text = match (minimal, &config.user_instructions) {
+        (true, Some(text)) => format!(
+            "{MINIMAL_INSTRUCTIONS}\n\n<user_instructions>\n{text}\n</user_instructions>"
+        ),
+        (true, None) => MINIMAL_INSTRUCTIONS.to_string(),
+        (false, _) => full_instructions.to_string(),
+    };
+    (text, false)
+}
+
+/// Whether the single conservative retry may swap the sent `instructions` for the
+/// full built-in prompt after the upstream rejected an optional knob.  Only the
+/// relay's own `minimal` text is such a knob.  An operator's file outranks every
+/// built-in and stays byte for byte.  Before this check the retry keyed on the
+/// `minimal` setting alone and silently replaced that file with the full prompt.
+fn retry_may_replace_instructions(sent: &str, operator: bool) -> bool {
+    !operator && sent.starts_with(MINIMAL_INSTRUCTIONS)
+}
+
 /// Stable per-conversation affinity id: hash of model + first message.  Within one
 /// tool loop the first (system) message is byte-stable, so every iteration of a
 /// burst shares the same session_id/prompt_cache_key and upstream prompt caching
@@ -915,16 +946,8 @@ pub async fn stream_chat_completions(
         // rides above everything else in the prompt and is the one part of it an
         // agent's own system prompt cannot reach, so whoever runs the relay should be
         // able to say what stands there -- RELAY_INSTRUCTIONS_FILE.
-        let instructions = match crate::core::config::custom_instructions() {
-            Some(text) => text,
-            None if minimal => match &config.user_instructions {
-                Some(text) => format!(
-                    "{MINIMAL_INSTRUCTIONS}\n\n<user_instructions>\n{text}\n</user_instructions>"
-                ),
-                None => MINIMAL_INSTRUCTIONS.to_string(),
-            },
-            None => full_instructions.clone(),
-        };
+        let (instructions, operator_instructions) =
+            first_request_instructions(&config, minimal, &full_instructions);
 
         println!("🔍 DEBUG - Processing {} messages", request.messages.len());
         println!(
@@ -1149,7 +1172,17 @@ pub async fn stream_chat_completions(
                             if let Some(object) = payload.as_object_mut() {
                                 object.remove("reasoning");
                                 object.remove("prompt_cache_key");
-                                if minimal {
+                                // Only the relay's own built-in `minimal` text is a
+                                // knob the upstream may have rejected.  An operator's
+                                // instructions file outranks that knob and is kept
+                                // byte for byte on the conservative retry, so a
+                                // rejected optional field can never silently replace
+                                // the operator's text with the full built-in prompt.
+                                let swap_instructions = retry_may_replace_instructions(
+                                    &instructions,
+                                    operator_instructions,
+                                );
+                                if swap_instructions {
                                     object.insert(
                                         "instructions".to_string(),
                                         serde_json::json!(full_instructions.clone()),
@@ -1157,8 +1190,13 @@ pub async fn stream_chat_completions(
                                 }
                             }
                             println!(
-                            "⚠️  Upstream {} — retrying once in conservative shape (no knobs, full instructions)",
-                            status
+                            "⚠️  Upstream {} — retrying once in conservative shape (no knobs, {})",
+                            status,
+                            if swap_instructions {
+                                "full instructions"
+                            } else {
+                                "instructions kept as sent"
+                            }
                         );
                             continue;
                         }
@@ -2575,6 +2613,12 @@ mod tests {
         SseTailThenCompleted,
         /// First request leaves an incomplete UTF-8 sequence; second completes.
         Utf8TailThenCompleted,
+        /// First request is rejected as a bad request (an optional knob the
+        /// upstream refuses); the retry completes.  Every request body is kept
+        /// so a test can read exactly which `instructions` went upstream.
+        RejectFirstThenCompleted {
+            bodies: Arc<StdMutex<Vec<Value>>>,
+        },
     }
 
     async fn spawn_upstream(mode: Upstream) -> (String, Arc<AtomicUsize>) {
@@ -2603,11 +2647,19 @@ mod tests {
 
         let counter = hits.clone();
         let app = axum::Router::new().fallback(axum::routing::any(
-            move |headers: axum::http::HeaderMap| {
+            move |headers: axum::http::HeaderMap, body: bytes::Bytes| {
             let mode = mode.clone();
             let counter = counter.clone();
             async move {
                 let hit = counter.fetch_add(1, AtomicOrdering::SeqCst);
+                if let Upstream::RejectFirstThenCompleted { bodies } = &mode {
+                    if let Ok(value) = serde_json::from_slice::<Value>(&body) {
+                        bodies
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .push(value);
+                    }
+                }
                 let completed = || {
                     Response::builder()
                         .status(200)
@@ -2619,6 +2671,14 @@ mod tests {
                         .unwrap()
                 };
                 match mode {
+                    Upstream::RejectFirstThenCompleted { .. } if hit > 0 => completed(),
+                    Upstream::RejectFirstThenCompleted { .. } => Response::builder()
+                        .status(400)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"error":{"message":"Unrecognized request argument: reasoning"}}"#,
+                        ))
+                        .unwrap(),
                     Upstream::Status(code, body) => Response::builder()
                         .status(code)
                         .header("content-type", "application/json")
@@ -3618,6 +3678,146 @@ mod tests {
             reqwest::StatusCode::UNAUTHORIZED,
             r#"{"error":{"code":"usage_limit_reached"}}"#,
         ));
+    }
+
+    /// Only the relay's own `minimal` stub is a knob the conservative retry may
+    /// swap for the full prompt.  An operator's instructions file is not: the old
+    /// check keyed on the `minimal` setting and replaced that file on the retry.
+    #[test]
+    fn only_the_builtin_minimal_stub_may_be_replaced_on_retry() {
+        assert!(retry_may_replace_instructions(MINIMAL_INSTRUCTIONS, false));
+        assert!(retry_may_replace_instructions(
+            &format!("{MINIMAL_INSTRUCTIONS}\n\n<user_instructions>\nbe terse\n</user_instructions>"),
+            false
+        ));
+        // The full prompt was already sent: nothing to fall back to.
+        assert!(!retry_may_replace_instructions(
+            crate::core::client_common::BASE_INSTRUCTIONS,
+            false
+        ));
+        // An operator's file that merely begins like the stub is still theirs.
+        assert!(!retry_may_replace_instructions(MINIMAL_INSTRUCTIONS, true));
+        assert!(!retry_may_replace_instructions(
+            "Always answer in Russian.",
+            true
+        ));
+    }
+
+    /// REAL PATH.  The upstream refuses an optional knob (400) and the relay
+    /// retries once conservatively.  Whatever stood in `instructions` on the first
+    /// request must stand there on the retry too, unless it was the relay's own
+    /// `minimal` stub.  Regression: a non-empty `instructions.txt` outranked the
+    /// `minimal` mode on the first request, and the retry silently put the full
+    /// built-in prompt in its place.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_conservative_retry_keeps_the_operators_instructions() {
+        let _guard = lever_guard();
+        let root = tempdir().unwrap();
+        write_account(root.path(), "primary", "acct-primary");
+        let router = AccountRouter::load(root.path()).await.unwrap();
+        let file = root.path().join("instructions.txt");
+        std::fs::write(&file, "Operator: answer only in haiku.").unwrap();
+        let previous = std::env::var_os(crate::core::config::RELAY_INSTRUCTIONS_FILE_ENV_VAR);
+        std::env::set_var(
+            crate::core::config::RELAY_INSTRUCTIONS_FILE_ENV_VAR,
+            &file,
+        );
+        let bodies = Arc::new(StdMutex::new(Vec::new()));
+        let (url, hits) = spawn_upstream(Upstream::RejectFirstThenCompleted {
+            bodies: bodies.clone(),
+        })
+        .await;
+        set_upstream_url(Some(url));
+        force_terminal_naming(TerminalNaming::Field);
+        let (mut config, request) = test_turn(root.path());
+        config.chatgpt_base_url = "https://chatgpt.com/backend-api/codex".to_string();
+
+        let mut rx = stream_chat_completions(&config, router.clone(), request, Client::new())
+            .await
+            .unwrap();
+        let mut said = String::new();
+        while let Some(item) = rx.recv().await {
+            if let Ok(event) = item {
+                if let Some(text) = event["choices"][0]["delta"]["content"].as_str() {
+                    said.push_str(text);
+                }
+            }
+        }
+        set_upstream_url(None);
+        match previous {
+            Some(value) => std::env::set_var(
+                crate::core::config::RELAY_INSTRUCTIONS_FILE_ENV_VAR,
+                value,
+            ),
+            None => std::env::remove_var(crate::core::config::RELAY_INSTRUCTIONS_FILE_ENV_VAR),
+        }
+
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 2, "exactly one retry");
+        assert_eq!(said, "ok");
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        let first = bodies[0]["instructions"].as_str().unwrap();
+        let second = bodies[1]["instructions"].as_str().unwrap();
+        assert_eq!(first, "Operator: answer only in haiku.");
+        assert_eq!(
+            second, first,
+            "the retry replaced the operator's instructions: {second:?}"
+        );
+        // The knobs really were dropped on the retry.
+        assert!(bodies[1].get("reasoning").is_none());
+        assert!(bodies[1].get("prompt_cache_key").is_none());
+    }
+
+    /// REAL PATH.  Without an operator's file the retry still falls back from the
+    /// `minimal` stub to the full built-in prompt, as it always did.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn a_conservative_retry_still_falls_back_from_the_minimal_stub() {
+        let _guard = lever_guard();
+        let root = tempdir().unwrap();
+        write_account(root.path(), "primary", "acct-primary");
+        let router = AccountRouter::load(root.path()).await.unwrap();
+        let previous = std::env::var_os(crate::core::config::RELAY_INSTRUCTIONS_FILE_ENV_VAR);
+        std::env::set_var(
+            crate::core::config::RELAY_INSTRUCTIONS_FILE_ENV_VAR,
+            root.path().join("missing-instructions.txt"),
+        );
+        let bodies = Arc::new(StdMutex::new(Vec::new()));
+        let (url, hits) = spawn_upstream(Upstream::RejectFirstThenCompleted {
+            bodies: bodies.clone(),
+        })
+        .await;
+        set_upstream_url(Some(url));
+        force_terminal_naming(TerminalNaming::Field);
+        let (mut config, request) = test_turn(root.path());
+        config.chatgpt_base_url = "https://chatgpt.com/backend-api/codex".to_string();
+
+        let mut rx = stream_chat_completions(&config, router.clone(), request, Client::new())
+            .await
+            .unwrap();
+        let mut said = String::new();
+        while let Some(item) = rx.recv().await {
+            if let Ok(event) = item {
+                if let Some(text) = event["choices"][0]["delta"]["content"].as_str() {
+                    said.push_str(text);
+                }
+            }
+        }
+        set_upstream_url(None);
+        match previous {
+            Some(value) => std::env::set_var(
+                crate::core::config::RELAY_INSTRUCTIONS_FILE_ENV_VAR,
+                value,
+            ),
+            None => std::env::remove_var(crate::core::config::RELAY_INSTRUCTIONS_FILE_ENV_VAR),
+        }
+
+        assert_eq!(hits.load(AtomicOrdering::SeqCst), 2, "exactly one retry");
+        assert_eq!(said, "ok");
+        let bodies = bodies.lock().unwrap();
+        assert_eq!(bodies[0]["instructions"], MINIMAL_INSTRUCTIONS);
+        assert_eq!(bodies[1]["instructions"], crate::core::client_common::BASE_INSTRUCTIONS);
     }
 
     #[test]

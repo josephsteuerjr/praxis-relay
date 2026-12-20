@@ -113,6 +113,47 @@ fn seconds(value: &Value) -> Option<f64> {
         .filter(|v| v.is_finite() && *v > 0.)
 }
 
+/// Duration, average frame rate and pixel size of the clip, read from an ffprobe
+/// report of its first video stream and of the container.
+///
+/// The duration is the CONTAINER's whenever ffprobe names one. A stream's own
+/// duration is only how long that stream has frames: a picture track that starts
+/// two seconds into a ten-second clip reports eight, and taking that for the clip
+/// cut the last two seconds out of every window and out of the overview. Frame
+/// timestamps (`-copyts -start_at_zero`) already lie on the container timeline,
+/// so one timeline now serves both the limits and the frames. A stream without a
+/// duration (Matroska) always needed the container figure; it is now the rule
+/// rather than a fallback.
+///
+/// The first video stream must also be a moving picture. An audio file's cover
+/// art is a one-frame video stream with a `0/0` frame rate; treated as a clip it
+/// handed the model that one picture under a five-second heading.
+fn video_facts(probe: &Value) -> Option<(f64, Option<f64>, (u64, u64))> {
+    let stream = probe["streams"][0].as_object()?;
+    let width = stream.get("width")?.as_u64()?;
+    let height = stream.get("height")?.as_u64()?;
+    // 0/0 is the only frame rate ffprobe reports for a still picture; a moving
+    // stream may carry a still first frame but never a 0/0 rate.
+    let still = stream
+        .get("avg_frame_rate")
+        .and_then(Value::as_str)
+        .is_some_and(|rate| rate.trim() == "0/0");
+    if still {
+        return None;
+    }
+    let rate = stream
+        .get("avg_frame_rate")
+        .and_then(Value::as_str)
+        .and_then(|s| s.split_once('/'))
+        .and_then(|(a, b)| {
+            let fps = a.parse::<f64>().ok()? / b.parse::<f64>().ok()?;
+            (fps.is_finite() && fps > 0.).then_some(fps)
+        });
+    let duration = seconds(&probe["format"]["duration"])
+        .or_else(|| seconds(&stream["duration"]))?;
+    Some((duration, rate, (width, height)))
+}
+
 impl Video {
     async fn open(file: &str) -> Result<Self> {
         let path = fs::canonicalize(file).context("Video file not found")?;
@@ -133,12 +174,8 @@ impl Video {
         )
         .await?;
         let probe: Value = serde_json::from_slice(&output.stdout)?;
-        let v = &probe["streams"][0];
-        let duration = seconds(&v["duration"])
-            .or_else(|| seconds(&probe["format"]["duration"]))
-            .context("Unknown video duration")?;
-        let width = v["width"].as_u64().context("No video track")?;
-        let height = v["height"].as_u64().context("No video track")?;
+        let (duration, rate, size) = video_facts(&probe).context("No video track")?;
+        let (width, height) = size;
         ensure!(
             duration <= 86400.
                 && width > 0
@@ -146,18 +183,11 @@ impl Video {
                 && width.saturating_mul(height) <= 40_000_000,
             "Unsupported video duration or dimensions"
         );
-        let rate = v["avg_frame_rate"]
-            .as_str()
-            .and_then(|s| s.split_once('/'))
-            .and_then(|(a, b)| {
-                let fps = a.parse::<f64>().ok()? / b.parse::<f64>().ok()?;
-                (fps.is_finite() && fps > 0.).then_some(fps)
-            });
         Ok(Self {
             path,
             duration,
             rate,
-            size: (width, height),
+            size,
         })
     }
 
@@ -587,5 +617,70 @@ mod tests {
         assert!(options(&args).unwrap().audio);
         args.insert(0, "--unknown".into());
         assert!(options(&args).is_err());
+    }
+
+    // ── ffprobe reports, verbatim from FFmpeg 9.1 ─────────────────────────────
+
+    /// Picture track that starts 2 s into a 10 s clip (sound from 0).  The stream
+    /// reports the 8 s it has frames for; the clip is the container's 10 s.
+    #[test]
+    fn the_clip_lasts_as_long_as_its_container_not_its_picture_track() {
+        let probe = json!({
+            "streams": [{"width": 320, "height": 192, "avg_frame_rate": "10/1",
+                         "start_time": "2.000000", "duration": "8.000000"}],
+            "format": {"start_time": "0.000000", "duration": "10.000000"}
+        });
+        let (duration, rate, size) = video_facts(&probe).unwrap();
+        assert_eq!(duration, 10.0);
+        assert_eq!(rate, Some(10.0));
+        assert_eq!(size, (320, 192));
+        // A window over the last two seconds is now inside the clip, and the
+        // overview reaches them.
+        let tail = Window {
+            video_id: "clip".into(),
+            start_seconds: 8.0,
+            end_seconds: 10.0,
+            fps: 1.,
+            width: 320,
+        };
+        assert_eq!(tail.count(duration).unwrap(), 2);
+        assert!(tail.count(8.0).is_err(), "the old figure cut these frames away");
+    }
+
+    /// Matroska names no stream duration at all: the container figure was the
+    /// only source before and stays the rule.
+    #[test]
+    fn a_stream_without_a_duration_takes_the_containers() {
+        let probe = json!({
+            "streams": [{"codec_name": "h264", "width": 320, "height": 192,
+                         "avg_frame_rate": "10/1", "start_time": "0.000000"}],
+            "format": {"start_time": "0.000000", "duration": "6.000000"}
+        });
+        let (duration, _, _) = video_facts(&probe).unwrap();
+        assert_eq!(duration, 6.0);
+    }
+
+    /// An audio file's cover art is the one "video" stream: one frame, 0/0.  It
+    /// is not a clip, and the model must not be handed it under a duration.
+    #[test]
+    fn a_cover_picture_is_not_a_video_track() {
+        let probe = json!({
+            "streams": [{"index": 1, "codec_name": "mjpeg", "width": 320, "height": 192,
+                         "avg_frame_rate": "0/0", "start_time": "0.000000",
+                         "duration": "5.000000"}],
+            "format": {"start_time": "0.000000", "duration": "5.000000"}
+        });
+        assert!(video_facts(&probe).is_none());
+    }
+
+    /// No container figure and no stream figure: unknown, never a guess.
+    #[test]
+    fn without_any_duration_the_clip_is_unknown() {
+        let probe = json!({
+            "streams": [{"width": 320, "height": 192, "avg_frame_rate": "25/1"}],
+            "format": {"start_time": "0.000000"}
+        });
+        assert!(video_facts(&probe).is_none());
+        assert!(video_facts(&json!({"streams": [], "format": {"duration": "3.0"}})).is_none());
     }
 }
