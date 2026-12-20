@@ -294,28 +294,34 @@ impl Video {
         ])
         .current_dir(tmp.path());
         let out = decode(&mut cmd).await?;
-        let mut frames = Vec::new();
-        for line in String::from_utf8_lossy(&out.stderr)
+        // `showinfo` logs every frame that passes the filter, while `-frames:v`
+        // stops the WRITE after `count`: on a clip whose frames lie far apart the
+        // log can name one frame more than was written. The written JPEGs are
+        // the frames; the log only supplies their times, in the same order.
+        let logged: Vec<f64> = String::from_utf8_lossy(&out.stderr)
             .lines()
             .filter(|s| s.starts_with("[Parsed_showinfo_") && s.contains(" pts_time:"))
-        {
-            let pts = line
-                .split_once(" pts:")
-                .and_then(|(_, s)| s.split_whitespace().next())
-                .context("Missing frame time")?
-                .parse::<i64>()? as f64
-                / 1_000_000.;
+            .map(|line| {
+                line.split_once(" pts:")
+                    .and_then(|(_, s)| s.split_whitespace().next())
+                    .context("Missing frame time")?
+                    .parse::<i64>()
+                    .map(|pts| pts as f64 / 1_000_000.)
+                    .context("Malformed frame time")
+            })
+            .collect::<Result<_>>()?;
+        let mut frames = Vec::new();
+        for (index, pts) in logged.iter().enumerate().take(count) {
             ensure!(
-                frames.len() < count
-                    && pts + 1e-6 >= start
+                pts + 1e-6 >= start
                     && pts < end
-                    && frames.last().is_none_or(|prev: &Frame| pts > prev.time),
+                    && frames.last().is_none_or(|prev: &Frame| *pts > prev.time),
                 "Unexpected frame timestamps"
             );
-            let jpg = fs::read(tmp.path().join(format!("{:03}.jpg", frames.len() + 1)))?;
+            let jpg = fs::read(tmp.path().join(format!("{:03}.jpg", index + 1)))?;
             ensure!(jpg.starts_with(&[255, 216]), "Missing JPEG frame");
             frames.push(Frame {
-                time: pts,
+                time: *pts,
                 image: STANDARD.encode(jpg),
             });
         }
