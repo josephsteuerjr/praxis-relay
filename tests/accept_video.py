@@ -14,6 +14,7 @@ import io
 binary=Path(sys.argv[1]).resolve()
 assert binary.is_file()
 calls=[]
+vfr=False
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self,*args): pass
     def do_POST(self):
@@ -22,6 +23,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
         data=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         calls.append(data)
         index=len(calls)
+        if vfr:
+            # One read over the whole clip at 1 fps, then the final answer.
+            if index==1:
+                args=dict(video_id='clip',start_seconds=0,end_seconds=5,fps=1,width=320)
+                call=dict(id='call_vfr',type='function',function=dict(name='video_read',arguments=json.dumps(args)))
+                msg=dict(role='assistant',content=None,tool_calls=[call])
+                finish='tool_calls'
+            else:
+                msg=dict(role='assistant',content='checked')
+                finish='stop'
+            b=json.dumps(dict(model=data['model'],choices=[dict(message=msg,finish_reason=finish)])).encode()
+            self.send_response(200)
+            self.send_header('Content-Type','application/json')
+            self.send_header('Content-Length',str(len(b)))
+            self.end_headers()
+            self.wfile.write(b)
+            return
         if index<3:
             args=dict(video_id='clip',start_seconds=0.5 if index==1 else 0.75,end_seconds=1.125 if index==1 else 1,fps=24 if index==1 else 8,width=320)
             call=dict(id=f'call_{index}',type='function',function=dict(name='video_read',arguments=json.dumps(args)))
@@ -75,5 +93,26 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127
                 assert [m['tool_call_id'] for m in req['messages'] if m['role']=='tool']==[f'call_{k+1}' for k in range(i)]
             assert not (root/'unused').exists()
             print('PASS video-read, audio',audio,flush=True)
+        # A clip with variable frame rate: a 3 s pause, then three frames 40 ms
+        # apart, then 4 s and 5 s. Sampling [0,5) at 1 fps must take the first
+        # frame of each second that has one (0, 3, 4), not the whole burst.
+        imgs=root/'imgs';imgs.mkdir()
+        for i in range(5):
+            subprocess.run(['ffmpeg','-v','error','-nostdin','-f','lavfi','-i',f'color=c=0x{i:02x}{i*40:02x}{i*50:02x}:size=320x192:rate=25:duration=0.04','-frames:v','1',str(imgs/f'{i}.png')],check=True,timeout=30)
+        listing=root/'list.txt'
+        listing.write_text(''.join(f"file '{(imgs/f'{i}.png').as_posix()}'\nduration {d}\n" for i,d in enumerate([3.0,0.04,0.04,0.92,1.0]))+f"file '{(imgs/'4.png').as_posix()}'\n")
+        vfr=root/'vfr.mp4'
+        subprocess.run(['ffmpeg','-v','error','-nostdin','-f','concat','-safe','0','-i',str(listing),'-fps_mode','passthrough','-c:v','libx264','-pix_fmt','yuv420p',str(vfr)],check=True,timeout=30)
+        calls.clear()
+        vfr=True
+        proc=subprocess.run([binary,'video-read','--json',vfr,'What happened?'],env=env,capture_output=True,timeout=75)
+        assert proc.returncode==0,proc.stderr
+        out=json.loads(proc.stdout)
+        assert out['answer']=='checked' and out['video']['duration_seconds']>=5,out
+        assert len(calls)==2 and len(out['reads'])==1,out
+        # One frame per second that has one: the burst 3.0/3.04/3.08 yields only its first frame.
+        assert out['reads'][0]['timestamps_seconds']==[0,3,4],out['reads'][0]
+        vfr=False
+        print('PASS video-read, variable frame rate clip',flush=True)
     finally:
         server.shutdown()

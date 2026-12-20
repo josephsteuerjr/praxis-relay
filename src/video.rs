@@ -37,15 +37,28 @@ impl Window {
                 && self.end_seconds <= duration + 1e-6,
             "Choose an interval inside the supplied clip"
         );
-        let length = self.end_seconds - self.start_seconds;
+        // Measure the window in whole microseconds, the scale FFmpeg keeps frame
+        // times on. In seconds `128.3 - 8.3` is `120.00000000000001` and a
+        // legitimate 120-second window was refused.
+        let micros = |seconds: f64| (seconds * 1_000_000.).round() as i64;
+        let length_us = micros(self.end_seconds) - micros(self.start_seconds);
+        ensure!(
+            length_us > 0,
+            "Choose an interval inside the supplied clip"
+        );
+        ensure!(
+            length_us <= 120_000_000,
+            "Shorten the interval to at most 120 seconds"
+        );
+        let length = length_us as f64 / 1_000_000.;
         ensure!(
             (0.01..=120.0).contains(&self.fps) && (64..=1280).contains(&self.width),
             "Use 0.01 to 120 fps and a width from 64 to 1280 pixels"
         );
         let n = ((length * self.fps - 1e-8).ceil() as usize).max(1);
         ensure!(
-            n <= MAX_READ && length <= 120.0,
-            "Shorten the interval to at most {MAX_READ} samples and 120 seconds"
+            n <= MAX_READ,
+            "Shorten the interval to at most {MAX_READ} samples"
         );
         Ok(n)
     }
@@ -229,8 +242,13 @@ impl Video {
         )
     }
 
-    // Select existing frames, never synthesize duplicates. Capture the PTS of
-    // the selected frames in microseconds instead of inferring it from fps.
+    // Select existing frames, never synthesize duplicates: the first frame at or
+    // after the window start, then the first frame at least 1/fps after the LAST
+    // SELECTED one. The old rule measured 1/fps from `start + selected_n/fps`,
+    // i.e. from where the n-th sample would have fallen had every slot been
+    // filled; after a pause in the frames the unused slots piled up and three
+    // real neighbouring frames 40 ms apart came out of one second. Capture the
+    // PTS of the selected frames in microseconds instead of inferring it from fps.
     async fn sample(
         &self,
         start: f64,
@@ -240,7 +258,7 @@ impl Video {
         count: usize,
     ) -> Result<Vec<Frame>> {
         let tmp = tempfile::tempdir()?;
-        let filter=format!("settb=AVTB,select='lt(t,{end:.9})*gte(t,{start:.9}+selected_n/{fps:.9}-0.000001)',scale=w='min(iw,{width})':h='min(ih,1280)':force_original_aspect_ratio=decrease,showinfo");
+        let filter=format!("settb=AVTB,select='lt(t,{end:.9})*(isnan(prev_selected_t)+gte(t,prev_selected_t+1/{fps:.9}-0.000001))',scale=w='min(iw,{width})':h='min(ih,1280)':force_original_aspect_ratio=decrease,showinfo");
         let mut cmd = decoder("ffmpeg");
         cmd.args([
             "-nostdin",
@@ -551,6 +569,33 @@ mod tests {
             fps: 24.,
             width: 320,
         }
+    }
+
+    #[test]
+    fn a_window_of_exactly_120_seconds_is_inside_the_limit() {
+        // 128.3 - 8.3 in f64 is 120.00000000000001: a legitimate window refused.
+        let window = Window {
+            start_seconds: 8.3,
+            end_seconds: 128.3,
+            fps: 0.1,
+            width: 320,
+            ..request()
+        };
+        assert_eq!(window.count(200.).unwrap(), 12);
+        // One microsecond past the limit is past it.
+        let over = Window {
+            end_seconds: 128.3 + 1e-6,
+            ..window
+        };
+        assert!(over.count(200.).is_err());
+        // The frame budget is its own limit, below the 120 s for dense reads.
+        let dense = Window {
+            start_seconds: 0.,
+            end_seconds: 2.,
+            fps: 24.,
+            ..request()
+        };
+        assert!(dense.count(2.).is_err());
     }
 
     #[test]

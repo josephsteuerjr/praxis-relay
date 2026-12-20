@@ -2467,14 +2467,23 @@ fn subscription_quota_error(status: reqwest::StatusCode, body: &str) -> bool {
     if status != reqwest::StatusCode::TOO_MANY_REQUESTS {
         return false;
     }
-    let parsed = serde_json::from_str::<Value>(body).ok();
-    let error = parsed
-        .as_ref()
-        .and_then(|value| value.get("error").or(Some(value)));
-    let code = error
-        .and_then(|value| value.get("code").or_else(|| value.get("type")))
-        .and_then(Value::as_str);
-    code == Some("usage_limit_reached") || body.contains("usage_limit_reached")
+    // A JSON body is classified by its structured code alone. Scanning the whole
+    // body for the word let a `rate_limit_exceeded` whose message merely said
+    // "not usage_limit_reached" park a healthy slot and move the relay, which the
+    // comment at the failover site forbids: only the explicit quota code may move
+    // it. A body that is not JSON at all has no code to read; the bare word is
+    // kept for it, as an exact match, because a real 429 once arrived as that.
+    match serde_json::from_str::<Value>(body) {
+        Ok(parsed) => {
+            let error = parsed.get("error").unwrap_or(&parsed);
+            error
+                .get("code")
+                .or_else(|| error.get("type"))
+                .and_then(Value::as_str)
+                == Some("usage_limit_reached")
+        }
+        Err(_) => body.trim() == "usage_limit_reached",
+    }
 }
 
 fn bounded_error_text(raw: &str) -> Option<String> {
@@ -3668,6 +3677,39 @@ mod tests {
         assert!(!subscription_quota_error(
             reqwest::StatusCode::UNAUTHORIZED,
             r#"{"error":{"code":"usage_limit_reached"}}"#,
+        ));
+    }
+
+    /// The structured code alone classifies a JSON body: a generic 429 whose
+    /// message merely mentions the quota code must not park a healthy slot. A
+    /// body that is not JSON at all keeps the bare word, exactly.
+    #[test]
+    fn a_generic_429_that_merely_mentions_the_quota_code_is_not_exhaustion() {
+        assert!(!subscription_quota_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"code":"rate_limit_exceeded","message":"Not usage_limit_reached; retry shortly."}}"#,
+        ));
+        assert!(!subscription_quota_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"type":"server_error","message":"usage_limit_reached"}}"#,
+        ));
+        // The code may also be `type`, or sit at the root.
+        assert!(subscription_quota_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"type":"usage_limit_reached"}}"#,
+        ));
+        assert!(subscription_quota_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"code":"usage_limit_reached"}"#,
+        ));
+        // Not JSON: the bare word, as an exact match and nothing wider.
+        assert!(subscription_quota_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            "  usage_limit_reached\r\n",
+        ));
+        assert!(!subscription_quota_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded, not usage_limit_reached",
         ));
     }
 
