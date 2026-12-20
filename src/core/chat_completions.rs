@@ -3767,9 +3767,10 @@ mod tests {
         write_account(root.path(), "primary", "acct-primary");
         let router = AccountRouter::load(root.path()).await.unwrap();
         let previous = std::env::var_os(crate::core::config::RELAY_INSTRUCTIONS_FILE_ENV_VAR);
+        let missing = root.path().join("no-such-instructions.txt");
         std::env::set_var(
             crate::core::config::RELAY_INSTRUCTIONS_FILE_ENV_VAR,
-            instructions_file.unwrap_or_else(|| root.path().join("no-such-instructions.txt")),
+            instructions_file.unwrap_or(missing.as_path()),
         );
         let bodies = Arc::new(StdMutex::new(Vec::new()));
         let (url, hits) = spawn_upstream(Upstream::RejectFirstThenCompleted {

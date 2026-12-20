@@ -50,7 +50,10 @@ impl Window {
             length_us <= 120_000_000,
             "Shorten the interval to at most 120 seconds"
         );
-        let length = length_us as f64 / 1_000_000.;
+        // The frame count keeps the seconds figure: quantising it to whole
+        // microseconds would turn 16/24 s into 666667 µs and a full 16-frame
+        // budget into 17.
+        let length = self.end_seconds - self.start_seconds;
         ensure!(
             (0.01..=120.0).contains(&self.fps) && (64..=1280).contains(&self.width),
             "Use 0.01 to 120 fps and a width from 64 to 1280 pixels"

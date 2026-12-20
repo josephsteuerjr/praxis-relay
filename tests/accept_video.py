@@ -101,11 +101,11 @@ with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(('127
             subprocess.run(['ffmpeg','-v','error','-nostdin','-f','lavfi','-i',f'color=c=0x{i:02x}{i*40:02x}{i*50:02x}:size=320x192:rate=25:duration=0.04','-frames:v','1',str(imgs/f'{i}.png')],check=True,timeout=30)
         listing=root/'list.txt'
         listing.write_text(''.join(f"file '{(imgs/f'{i}.png').as_posix()}'\nduration {d}\n" for i,d in enumerate([3.0,0.04,0.04,0.92,1.0]))+f"file '{(imgs/'4.png').as_posix()}'\n")
-        vfr=root/'vfr.mp4'
-        subprocess.run(['ffmpeg','-v','error','-nostdin','-f','concat','-safe','0','-i',str(listing),'-fps_mode','passthrough','-c:v','libx264','-pix_fmt','yuv420p',str(vfr)],check=True,timeout=30)
+        vfr_file=root/'vfr.mp4'
+        subprocess.run(['ffmpeg','-v','error','-nostdin','-f','concat','-safe','0','-i',str(listing),'-fps_mode','passthrough','-c:v','libx264','-pix_fmt','yuv420p',str(vfr_file)],check=True,timeout=30)
         calls.clear()
         vfr=True
-        proc=subprocess.run([binary,'video-read','--json',vfr,'What happened?'],env=env,capture_output=True,timeout=75)
+        proc=subprocess.run([binary,'video-read','--json',str(vfr_file),'What happened?'],env=env,capture_output=True,timeout=75)
         assert proc.returncode==0,proc.stderr
         out=json.loads(proc.stdout)
         assert out['answer']=='checked' and out['video']['duration_seconds']>=5,out
