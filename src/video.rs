@@ -261,7 +261,7 @@ impl Video {
         count: usize,
     ) -> Result<Vec<Frame>> {
         let tmp = tempfile::tempdir()?;
-        let filter=format!("settb=AVTB,select='lt(t,{end:.9})*(isnan(prev_selected_t)+gte(t,prev_selected_t+1/{fps:.9}-0.000001))',scale=w='min(iw,{width})':h='min(ih,1280)':force_original_aspect_ratio=decrease,showinfo");
+        let filter=format!("settb=AVTB,select='gte(t,{start:.9}-0.000001)*lt(t,{end:.9})*(isnan(prev_selected_t)+gte(t,prev_selected_t+1/{fps:.9}-0.000001))',scale=w='min(iw,{width})':h='min(ih,1280)':force_original_aspect_ratio=decrease,showinfo");
         let mut cmd = decoder("ffmpeg");
         cmd.args([
             "-nostdin",
