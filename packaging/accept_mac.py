@@ -59,9 +59,11 @@ with tempfile.TemporaryDirectory(prefix='relay-rendered-') as temporary:
    check(True,'light WKWebView renders its actual API address, confirmed by native OCR')
    duplicate=subprocess.run([str(desktop)],env=env,stdout=log,stderr=log,timeout=20)
    check(duplicate.returncode==0 and process.poll() is None,'second launch preserves the original native instance')
-   # Avoid the most ambiguous small glyphs: 0/O, 1/I and 7/slash. Alternate
+   # Avoid the most ambiguous small glyphs: 0/O, 1/I, 7/slash and 5/Y. On the
+   # macos-26-intel runners Vision read a crisp `5` of the dark theme as `Y`
+   # three times in a row (the app had rendered it correctly). Alternate
    # Vision candidates still have to contain this exact random fixture nonce.
-   marker = ''.join(secrets.choice('2345689') for _ in range(6))
+   marker = ''.join(secrets.choice('234689') for _ in range(6))
    label = 'QA ' + marker
    (args.out/'fixture.json').write_text(
        json.dumps({'port':port,'label':label,'ocr_marker':marker}), encoding='utf8')
