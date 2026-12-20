@@ -313,8 +313,8 @@ impl Video {
         let mut frames = Vec::new();
         for (index, pts) in logged.iter().enumerate().take(count) {
             ensure!(
-                pts + 1e-6 >= start
-                    && pts < end
+                *pts + 1e-6 >= start
+                    && *pts < end
                     && frames.last().is_none_or(|prev: &Frame| *pts > prev.time),
                 "Unexpected frame timestamps"
             );
