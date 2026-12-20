@@ -434,6 +434,16 @@ fn upstream_failure_detail(event: &Value) -> String {
     }
 }
 
+/// A string code takes precedence. A missing or null code leaves the
+/// structured error type available for both HTTP and SSE.
+fn is_subscription_quota(error: &Value) -> bool {
+    error
+        .get("code")
+        .and_then(Value::as_str)
+        .or_else(|| error.get("type").and_then(Value::as_str))
+        == Some("usage_limit_reached")
+}
+
 /// A 200/SSE response can carry the same subscription exhaustion as HTTP 429.
 /// Only an explicit error code qualifies; quoted prose is never routing authority.
 fn streamed_quota_reset(event: &Value) -> Option<QuotaReset> {
@@ -442,11 +452,7 @@ fn streamed_quota_reset(event: &Value) -> Option<QuotaReset> {
         .and_then(|r| r.get("error"))
         .or_else(|| event.get("error"))
         .unwrap_or(event);
-    let code = error
-        .get("code")
-        .or_else(|| error.get("type"))
-        .and_then(Value::as_str);
-    if code != Some("usage_limit_reached") {
+    if !is_subscription_quota(error) {
         return None;
     }
     let (resets_at, resets_in_seconds) = quota_reset_from_body(&error.to_string());
@@ -2474,16 +2480,7 @@ fn subscription_quota_error(status: reqwest::StatusCode, body: &str) -> bool {
     // it. A body that is not JSON at all has no code to read; the bare word is
     // kept for it, as an exact match, because a real 429 once arrived as that.
     match serde_json::from_str::<Value>(body) {
-        Ok(parsed) => {
-            let error = parsed.get("error").unwrap_or(&parsed);
-            // A present-but-null `code` must not hide a valid `type`.
-            error
-                .get("code")
-                .or_else(|| error.get("type"))
-                .and_then(Value::as_str)
-                .or_else(|| error.get("type").and_then(Value::as_str))
-                == Some("usage_limit_reached")
-        }
+        Ok(parsed) => is_subscription_quota(parsed.get("error").unwrap_or(&parsed)),
         Err(_) => body.trim() == "usage_limit_reached",
     }
 }
@@ -2584,6 +2581,7 @@ mod tests {
         },
         StreamQuota {
             prefix: &'static str,
+            null_code: bool,
             exhaust_standby: bool,
             accounts_seen: Arc<StdMutex<Vec<String>>>,
         },
@@ -2785,11 +2783,17 @@ mod tests {
                         Response::builder().status(code).header("content-type", "application/json")
                             .body(Body::from(body)).unwrap()
                     }
-                    Upstream::StreamQuota { prefix, exhaust_standby, accounts_seen } => {
+                    Upstream::StreamQuota { prefix, null_code, exhaust_standby, accounts_seen } => {
                         let account = headers.get("chatgpt-account-id").unwrap().to_str().unwrap();
                         accounts_seen.lock().unwrap().push(account.to_string());
                         let body = if account == "acct-primary" || exhaust_standby {
-                            format!("{prefix}data: {{\"type\":\"response.failed\",\"response\":{{\"error\":{{\"code\":\"usage_limit_reached\",\"resets_in_seconds\":600}}}}}}\n\n")
+                            let error = if null_code {
+                                json!({"code":null,"type":"usage_limit_reached","resets_in_seconds":600})
+                            } else {
+                                json!({"code":"usage_limit_reached","resets_in_seconds":600})
+                            };
+                            let event = json!({"type":"response.failed","response":{"error":error}});
+                            format!("{prefix}data: {event}\n\n")
                         } else {
                             "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5.6-sol\"}}\n\n".to_string()
                         };
@@ -2985,11 +2989,14 @@ mod tests {
     #[allow(clippy::await_holding_lock)]
     async fn sse_quota_switches_credentials_before_output_and_reports_exhaustion() {
         let _guard = lever_guard();
-        for exhaust_standby in [false, true] {
+        for (exhaust_standby, null_code) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
             let seen = Arc::new(StdMutex::new(Vec::new()));
             let (wire, hits, router) = run_turn_with_account_count(
                 Upstream::StreamQuota {
                     prefix: "",
+                    null_code,
                     exhaust_standby,
                     accounts_seen: seen.clone(),
                 },
@@ -3034,15 +3041,50 @@ mod tests {
             "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"partial text\"}]}}\n\n",
             "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"item-one\",\"call_id\":\"call-one\",\"name\":\"fixture_tool\",\"arguments\":\"{}\"}}\n\n",
         ] {
-            let seen = Arc::new(StdMutex::new(Vec::new()));
-            let (wire, hits, router) = run_turn_with_account_count(Upstream::StreamQuota {
-                prefix, exhaust_standby: false, accounts_seen: seen.clone(),
-            }, TerminalNaming::Field, 2).await;
-            assert_eq!(hits, 1, "partial text/tool must never be replayed");
-            assert_eq!(*seen.lock().unwrap(), ["acct-primary"]);
-            assert_eq!(router.active_slot().await, "secondary", "standby is selected for the NEXT request");
-            assert_eq!(last(&wire)["relay_terminal"]["code"], TERMINAL_TORN);
-            assert!(wire.len() > 1, "the actual partial result remains visible");
+            for null_code in [false, true] {
+                let seen = Arc::new(StdMutex::new(Vec::new()));
+                let (wire, hits, router) = run_turn_with_account_count(
+                    Upstream::StreamQuota {
+                        prefix,
+                        null_code,
+                        exhaust_standby: false,
+                        accounts_seen: seen.clone(),
+                    },
+                    TerminalNaming::Field,
+                    2,
+                )
+                .await;
+                assert_eq!(hits, 1, "partial text/tool must never be replayed");
+                assert_eq!(*seen.lock().unwrap(), ["acct-primary"]);
+                assert_eq!(
+                    router.active_slot().await,
+                    "secondary",
+                    "standby is selected for the NEXT request"
+                );
+                assert_eq!(last(&wire)["relay_terminal"]["code"], TERMINAL_TORN);
+                assert!(wire.len() > 1, "the actual partial result remains visible");
+            }
+        }
+    }
+
+    #[test]
+    fn structured_quota_codes_agree_for_http_and_streams() {
+        for (code, expected) in [
+            (Value::Null, true),
+            (json!("usage_limit_reached"), true),
+            (json!("rate_limit_exceeded"), false),
+        ] {
+            let body = json!({"error": {
+                "code": code, "type": "usage_limit_reached", "resets_in_seconds": 42
+            }});
+            assert_eq!(
+                subscription_quota_error(reqwest::StatusCode::TOO_MANY_REQUESTS, &body.to_string()),
+                expected
+            );
+            assert_eq!(
+                streamed_quota_reset(&body).and_then(|q| q.resets_in_seconds),
+                expected.then_some(42)
+            );
         }
     }
 

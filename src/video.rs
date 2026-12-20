@@ -16,6 +16,9 @@ Default model: gpt-6.3-astra. --json includes the actual frame times in seconds.
 const OVERVIEW: usize = 4;
 const MAX_READ: usize = MAX_IMAGE_PARTS_PER_REQUEST - OVERVIEW;
 const MAX_ROUNDS: usize = 5;
+// Use the same first non-attached video track for probing and decoding.
+// FFmpeg's uppercase V excludes cover art and attached thumbnails.
+const VIDEO_STREAM: &str = "V:0";
 const FORMATS: &str = "mov,matroska,webm,avi,mpeg,mpegts,gif,ogg,flv";
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -42,10 +45,7 @@ impl Window {
         // legitimate 120-second window was refused.
         let micros = |seconds: f64| (seconds * 1_000_000.).round() as i64;
         let length_us = micros(self.end_seconds) - micros(self.start_seconds);
-        ensure!(
-            length_us > 0,
-            "Choose an interval inside the supplied clip"
-        );
+        ensure!(length_us > 0, "Choose an interval inside the supplied clip");
         ensure!(
             length_us <= 120_000_000,
             "Shorten the interval to at most 120 seconds"
@@ -114,10 +114,18 @@ async fn decode(cmd: &mut Command) -> Result<std::process::Output> {
     Ok(out)
 }
 
+#[derive(Clone, Copy)]
+enum Sampling {
+    Overview,
+    Grid,
+    Detail,
+}
+
 struct Video {
     path: PathBuf,
     duration: f64,
     rate: Option<f64>,
+    nominal_rate: Option<f64>,
     size: (u64, u64),
 }
 
@@ -127,6 +135,12 @@ fn seconds(value: &Value) -> Option<f64> {
         .parse::<f64>()
         .ok()
         .filter(|v| v.is_finite() && *v > 0.)
+}
+
+fn frame_rate(value: &Value) -> Option<f64> {
+    let (num, den) = value.as_str()?.split_once('/')?;
+    let fps = num.parse::<f64>().ok()? / den.parse::<f64>().ok()?;
+    (fps.is_finite() && fps > 0.).then_some(fps)
 }
 
 /// Duration, average frame rate and pixel size of the clip, read from an ffprobe
@@ -141,28 +155,20 @@ fn seconds(value: &Value) -> Option<f64> {
 /// duration (Matroska) always needed the container figure; it is now the rule
 /// rather than a fallback.
 ///
-/// The first video stream must also be a moving picture. An audio file's cover
-/// art (M4A/MP4 attached picture) is the one video stream, one frame with a
-/// `0/0` frame rate; treated as a clip it handed the model that single picture
-/// under the container's heading. The relay keeps asking for `v:0`: `V:0` was
-/// measured and does not tell a cover from a clip inside Matroska either, so it
-/// would promise what it cannot keep.
+/// An unknown average rate (0/0) is common in variable-rate WebM without
+/// DefaultDuration. Inspect the attachment flag independently of the rate.
 fn video_facts(probe: &Value) -> Option<(f64, Option<f64>, (u64, u64))> {
     let stream = probe["streams"][0].as_object()?;
     let width = stream.get("width")?.as_u64()?;
     let height = stream.get("height")?.as_u64()?;
-    let average = stream.get("avg_frame_rate").and_then(Value::as_str);
-    // `0/0` is the frame rate ffprobe reports for a still picture; a moving
-    // stream may hold a still first frame but never reports `0/0`.
-    if average.is_some_and(|rate| rate.trim() == "0/0") {
+    if stream
+        .get("disposition")
+        .and_then(|d| d["attached_pic"].as_u64())
+        == Some(1)
+    {
         return None;
     }
-    let rate = average
-        .and_then(|s| s.split_once('/'))
-        .and_then(|(a, b)| {
-            let fps = a.parse::<f64>().ok()? / b.parse::<f64>().ok()?;
-            (fps.is_finite() && fps > 0.).then_some(fps)
-        });
+    let rate = stream.get("avg_frame_rate").and_then(frame_rate);
     let duration = seconds(&probe["format"]["duration"])
         .or_else(|| stream.get("duration").and_then(seconds))?;
     Some((duration, rate, (width, height)))
@@ -178,9 +184,9 @@ impl Video {
                     "-v",
                     "error",
                     "-select_streams",
-                    "v:0",
+                    VIDEO_STREAM,
                     "-show_entries",
-                    "stream=width,height,avg_frame_rate,duration:format=duration",
+                    "stream=width,height,avg_frame_rate,r_frame_rate,duration:stream_disposition=attached_pic:format=duration",
                     "-of",
                     "json",
                 ])
@@ -197,10 +203,41 @@ impl Video {
                 && width.saturating_mul(height) <= 40_000_000,
             "Unsupported video duration or dimensions"
         );
+        // Some containers also carry a single, unflagged picture. Only
+        // ambiguous streams need this bounded decode. Compare timestamps,
+        // not pixel content: a static scene is still a valid clip.
+        if rate.is_none() {
+            let output = decode(
+                decoder("ffprobe")
+                    .args([
+                        "-v",
+                        "error",
+                        "-select_streams",
+                        VIDEO_STREAM,
+                        "-read_intervals",
+                        "%+#32",
+                        "-show_entries",
+                        "frame=best_effort_timestamp",
+                        "-of",
+                        "json",
+                    ])
+                    .arg(&path),
+            )
+            .await?;
+            let frames: Value = serde_json::from_slice(&output.stdout)?;
+            let mut times = frames["frames"]
+                .as_array()
+                .context("No video track")?
+                .iter()
+                .filter_map(|frame| frame["best_effort_timestamp"].as_i64());
+            let first = times.next().context("No video track")?;
+            ensure!(times.any(|t| t != first), "No video track");
+        }
         Ok(Self {
             path,
             duration,
             rate,
+            nominal_rate: frame_rate(&probe["streams"][0]["r_frame_rate"]),
             size,
         })
     }
@@ -245,23 +282,87 @@ impl Video {
         )
     }
 
-    // Select existing frames, never synthesize duplicates: the first frame at or
-    // after the window start, then the first frame at least 1/fps after the LAST
-    // SELECTED one. The old rule measured 1/fps from `start + selected_n/fps`,
-    // i.e. from where the n-th sample would have fallen had every slot been
-    // filled; after a pause in the frames the unused slots piled up and three
-    // real neighbouring frames 40 ms apart came out of one second. Capture the
-    // PTS of the selected frames in microseconds instead of inferring it from fps.
+    async fn read_window(&self, window: &Window) -> Result<Vec<Frame>> {
+        let read = |mode| {
+            self.sample(
+                window.start_seconds,
+                window.end_seconds,
+                window.fps,
+                window.width,
+                mode,
+            )
+        };
+        let detail = read(Sampling::Detail).await?;
+        if detail.len() <= MAX_READ {
+            return Ok(detail);
+        }
+
+        // Rare overflow: let the same filter on the original input clock
+        // identify the first frame of every occupied slot. Recomputing slots
+        // from rounded microsecond timestamps can misclassify a boundary.
+        let mut frames = read(Sampling::Grid).await?;
+        for frame in detail {
+            if frames.len() == MAX_READ {
+                break;
+            }
+            if !frames.iter().any(|other| other.time == frame.time) {
+                frames.push(frame);
+            }
+        }
+        frames.sort_by(|a, b| a.time.total_cmp(&b.time));
+        Ok(frames)
+    }
+
+    // Take the first real frame in each occupied slot of the requested
+    // grid. A pause skips slots. A late frame never shifts the next deadline.
     async fn sample(
         &self,
         start: f64,
         end: f64,
         fps: f64,
         width: u32,
-        count: usize,
+        mode: Sampling,
     ) -> Result<Vec<Frame>> {
         let tmp = tempfile::tempdir()?;
-        let filter=format!("settb=AVTB,select='gte(t,{start:.9}-0.000001)*lt(t,{end:.9})*(isnan(prev_selected_t)+gte(t,prev_selected_t+1/{fps:.9}-0.000001))',scale=w='min(iw,{width})':h='min(ih,1280)':force_original_aspect_ratio=decrease,showinfo");
+        // A frame exactly on a grid line belongs to the new slot. Allow
+        // one nanosecond for floating-point subtraction (0.12 - 0.02).
+        let slot = |time: &str| format!("floor(({time}-{start:.9}+1e-9)*{fps})");
+        let mut take = format!("gt({},{})", slot("t"), slot("prev_selected_t"));
+        // A native read may be based on the average reported to the model
+        // or on the nominal rate. Allow rounded rates such as 29.97.
+        let frame_level = matches!(mode, Sampling::Detail)
+            && [self.rate, self.nominal_rate]
+                .into_iter()
+                .flatten()
+                .any(|rate| fps >= rate * (1. - 1e-5));
+        // Window::count validates the requested grid, not the number of
+        // native frames. One extra local JPEG detects overflow before send.
+        let count = match mode {
+            Sampling::Overview => 1,
+            _ if frame_level => MAX_READ + 1,
+            _ => MAX_READ,
+        };
+        if frame_level {
+            // Two native frames can land in one slot when the input clock
+            // rounds their PTS. Keep them if they are at least one period
+            // apart rounded down to whole input ticks (e.g. 3 or 4 ticks
+            // per frame for 30 fps on a centisecond clock). Never take the
+            // same timestamp twice. The grid still skips gaps in the source.
+            let ticks = format!("max(1,floor(1/(TB*{fps})+1e-7))");
+            take.push_str(&format!("+gte(pts-prev_selected_pts,{ticks})"));
+        }
+        // Apply the half-open bounds at the precision of the reported PTS.
+        let first_us = (start * 1_000_000.).round() as i64;
+        let end_us = end * 1_000_000.;
+        // With no selected frame the MJPEG encoder has no color range
+        // metadata. Negotiate full-range JPEG formats up front so an empty
+        // window returns zero images and the caller can request another.
+        let filter = format!(
+            "select='gte(round(t*1e6),{first_us})*lt(round(t*1e6),{end_us:.3})*\
+             (isnan(prev_selected_t)+{take})',settb=AVTB,\
+             scale=w='min(iw,{width})':h='min(ih,1280)':force_original_aspect_ratio=decrease,\
+             format=yuvj420p|yuvj422p|yuvj444p,showinfo"
+        );
         let mut cmd = decoder("ffmpeg");
         cmd.args([
             "-nostdin",
@@ -270,8 +371,10 @@ impl Video {
             "info",
             "-ss",
             &format!("{start:.9}"),
+            // The input cutoff rounds to the stream clock. Give it headroom
+            // so the filter owns the exclusive end even between ticks.
             "-t",
-            &format!("{:.9}", end - start),
+            &format!("{:.9}", end - start + 0.5),
             "-copyts",
             "-start_at_zero",
             "-i",
@@ -279,7 +382,7 @@ impl Video {
         .arg(&self.path)
         .args([
             "-map",
-            "0:v:0",
+            &format!("0:{VIDEO_STREAM}"),
             "-an",
             "-vf",
             &filter,
@@ -410,7 +513,9 @@ pub(crate) async fn run(args: &[String]) -> Result<()> {
     let mut preview = Vec::new();
     for i in 0..OVERVIEW {
         let start = video.duration * i as f64 / OVERVIEW as f64;
-        let mut sample = video.sample(start, video.duration, 1., 384, 1).await?;
+        let mut sample = video
+            .sample(start, video.duration, 1., 384, Sampling::Overview)
+            .await?;
         if let Some(frame) = sample.pop() {
             if preview.last().is_none_or(|p: &Frame| p.time < frame.time) {
                 preview.push(frame)
@@ -517,16 +622,8 @@ pub(crate) async fn run(args: &[String]) -> Result<()> {
             let window = call_args(call)?;
             let receipt = if detail.is_some() {
                 json!({"error":"Only one window per turn. Request this interval separately."})
-            } else if let Ok(n) = window.count(video.duration) {
-                let frames = video
-                    .sample(
-                        window.start_seconds,
-                        window.end_seconds,
-                        window.fps,
-                        window.width,
-                        n,
-                    )
-                    .await?;
+            } else if window.count(video.duration).is_ok() {
+                let frames = video.read_window(&window).await?;
                 if frames.is_empty() {
                     json!({"error":"No frame inside this interval. Choose a wider window."})
                 } else {
@@ -696,7 +793,10 @@ mod tests {
             width: 320,
         };
         assert_eq!(tail.count(duration).unwrap(), 2);
-        assert!(tail.count(8.0).is_err(), "the old figure cut these frames away");
+        assert!(
+            tail.count(8.0).is_err(),
+            "the old figure cut these frames away"
+        );
     }
 
     /// Matroska names no stream duration at all: the container figure was the
@@ -718,10 +818,24 @@ mod tests {
     fn a_cover_picture_is_not_a_video_track() {
         let probe = json!({
             "streams": [{"index": 1, "codec_name": "mjpeg", "width": 320, "height": 192,
-                         "avg_frame_rate": "0/0", "start_time": "0.000000",
+                         "avg_frame_rate": "0/0", "disposition": {"attached_pic": 1},
+                         "start_time": "0.000000",
                          "duration": "5.000000"}],
             "format": {"start_time": "0.000000", "duration": "5.000000"}
         });
+        assert!(video_facts(&probe).is_none());
+    }
+
+    #[test]
+    fn an_unknown_frame_rate_is_independent_of_the_cover_flag() {
+        let mut probe = json!({
+            "streams": [{"width": 160, "height": 120, "avg_frame_rate": "0/0",
+                         "disposition": {"attached_pic": 0}}],
+            "format": {"duration": "2.920000"}
+        });
+        assert_eq!(video_facts(&probe), Some((2.92, None, (160, 120))));
+        probe["streams"][0]["avg_frame_rate"] = json!("25/1");
+        probe["streams"][0]["disposition"]["attached_pic"] = json!(1);
         assert!(video_facts(&probe).is_none());
     }
 

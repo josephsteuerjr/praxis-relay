@@ -48,6 +48,10 @@ Only process trusted files you may share with the provider. Repeated requests
 consume subscription quota. The original video file stays on your machine.
 
 Use `--json` to inspect `answer`, `video`, `reads` and per-request `usage`.
+Sampling uses the requested time grid and skips gaps in the source. Check
+each read’s `timestamps_seconds` for the actual frame times. A clip with an
+unknown `video.average_fps` can still be read if its frames have distinct
+timestamps. The client skips attached cover art.
 An empty `reads` means the model only saw the overview. Select a different
 vision and tool capable model with `--model ID`. See the
 [agent guide](AGENT-GUIDE.md) for limits and platform paths.
