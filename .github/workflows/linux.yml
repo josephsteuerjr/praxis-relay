@@ -31,6 +31,8 @@ jobs:
             cargo build --release --locked --bin praxis-relay-headless
             cargo build --manifest-path desktop/Cargo.toml --release --locked --target-dir target
             python3 tests/accept_headless.py target/release/praxis-relay-headless
+            ffmpeg -version
+            python3 tests/accept_video.py target/release/praxis-relay-headless
             python3 tests/accept_unix.py target/release/praxis-relay-headless
             python3 packaging/bundle.py linux --out dist --binaries target/release --commit "${{ github.sha }}"
           '

@@ -1,6 +1,7 @@
 # Praxis Relay
 
-Praxis Relay 1.4.0 adds model-directed video inspection alongside ten-minute audio, signed updates on demand and a
+Praxis Relay 1.4.1 fixes video inspection on FFmpeg 9, which removed `-vsync`.
+Relay supports model-directed video inspection, ten-minute audio, signed updates on demand and a
 [client guide for agents](AGENT-GUIDE.md). The relay keeps the model catalog
 dynamic. `gpt-6.3-astra` is available when supported by the active account.
 The offline Codex protocol fallback is 0.177.4. Automatic version discovery and
@@ -29,8 +30,8 @@ installed-package validation targets. A headless archive needs no display.
 
 ## Inspect local video
 
-Start the desktop API or run `praxis-relay-headless serve`. Install FFmpeg and
-ffprobe on PATH for this optional command. In a second terminal, run:
+Start the desktop API or run `praxis-relay-headless serve`. Install FFmpeg 5.1+
+with both `ffmpeg` and `ffprobe` on PATH for this optional command. In a second terminal, run:
 
 ```text
 praxis-relay-headless video-read clip.mp4 "What changes between the two jumps?"

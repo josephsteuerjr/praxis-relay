@@ -3046,7 +3046,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-relay"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -3082,7 +3082,7 @@ dependencies = [
 
 [[package]]
 name = "praxis-relay-desktop"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "praxis-relay",
  "serde_json",

@@ -10,7 +10,7 @@ use tokio::process::Command;
 
 const HELP: &str =
     "praxis-relay-headless video-read [--json] [--audio] [--model MODEL] FILE QUESTION
-Start Relay first. Requires ffmpeg and ffprobe on PATH. Use a trusted local file.
+Start Relay first. Requires FFmpeg 5.1+ (ffmpeg and ffprobe) on PATH. Use a trusted local file.
 Sends sampled frames to the model. --audio also sends the soundtrack (up to 600s).
 Default model: gpt-6.3-astra. --json includes the actual frame times in seconds.";
 const OVERVIEW: usize = 4;
@@ -234,8 +234,9 @@ impl Video {
             "-an",
             "-vf",
             &filter,
-            "-vsync",
-            "0",
+            // Keep each JPEG aligned with its showinfo PTS even for sparse reads.
+            "-fps_mode",
+            "passthrough",
             "-frames:v",
             &count.to_string(),
             "-q:v",

@@ -33,6 +33,16 @@ jobs:
         run: cargo build --release --locked --bin praxis-relay-headless
       - name: Accept actual headless process
         run: python tests/accept_headless.py target/release/praxis-relay-headless.exe
+      - name: Accept video reads with FFmpeg 9.1 (no legacy vsync option)
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP/ffmpeg.zip"
+          Invoke-WebRequest https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd') { throw 'Unexpected FFmpeg archive' }
+          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP/ffmpeg"
+          $env:PATH = "$env:RUNNER_TEMP/ffmpeg/ffmpeg-9.1-essentials_build/bin;$env:PATH"
+          ffmpeg -version
+          python tests/accept_video.py target/release/praxis-relay-headless.exe
       - uses: actions/upload-artifact@v7
         with:
           name: headless-candidate-${{ github.sha }}
