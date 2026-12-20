@@ -2476,10 +2476,12 @@ fn subscription_quota_error(status: reqwest::StatusCode, body: &str) -> bool {
     match serde_json::from_str::<Value>(body) {
         Ok(parsed) => {
             let error = parsed.get("error").unwrap_or(&parsed);
+            // A present-but-null `code` must not hide a valid `type`.
             error
                 .get("code")
                 .or_else(|| error.get("type"))
                 .and_then(Value::as_str)
+                .or_else(|| error.get("type").and_then(Value::as_str))
                 == Some("usage_limit_reached")
         }
         Err(_) => body.trim() == "usage_limit_reached",
@@ -3701,6 +3703,11 @@ mod tests {
         assert!(subscription_quota_error(
             reqwest::StatusCode::TOO_MANY_REQUESTS,
             r#"{"code":"usage_limit_reached"}"#,
+        ));
+        // A null `code` beside a valid `type`.
+        assert!(subscription_quota_error(
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":{"code":null,"type":"usage_limit_reached"}}"#,
         ));
         // Not JSON: the bare word, as an exact match and nothing wider.
         assert!(subscription_quota_error(
