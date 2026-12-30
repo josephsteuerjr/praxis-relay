@@ -53,6 +53,15 @@ with tempfile.TemporaryDirectory(prefix='relay-rendered-') as temporary:
              and (label is None or any(label in s for s in readings)))
     if not matches():
      text.extend(json.loads(run(ocr,target,'fast')))
+    if not matches():
+     # On a 1x display Vision merged the first digit into the QA prefix.
+     # Re-read the same pixels at double size, never substitute characters
+     # or pass the expected nonce to OCR. Preserve the original screenshot.
+     scaled=args.out/('scaled-'+name)
+     width=int(run('sips','-g','pixelWidth',target).split()[-1])
+     run('sips','--resampleWidth',str(width*2),target,'--out',scaled)
+     text.extend(json.loads(run(ocr,scaled)))
+     if not matches():text.extend(json.loads(run(ocr,scaled,'fast')))
     (args.out/(name+'.ocr.json')).write_text(json.dumps(text,ensure_ascii=False,indent=2))
     return matches()
    wait_for(lambda:rendered('native-light.png'))
