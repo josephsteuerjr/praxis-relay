@@ -269,4 +269,4 @@ def run(tmp):
 if __name__ == '__main__':
     assert os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('QA_RUNNER') == 'github-hosted'
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
-        run(Path(temp))
+        run(Path(temp).resolve())

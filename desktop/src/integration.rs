@@ -52,6 +52,8 @@ fn run(cmd: &mut Command) -> io::Result<String> {
         .env_remove("RELAY_CLIENT_KEY")
         .output()?;
     if !out.status.success() {
+        #[cfg(test)]
+        eprintln!("{}", String::from_utf8_lossy(&out.stderr));
         return Err(io::Error::other(format!(
             "Системная команда: {}",
             out.status
@@ -90,7 +92,8 @@ fn shortcut(exe: &Path, action: &str, test_dir: Option<&Path>) -> io::Result<Ent
     let script = include_str!("integration/startup.ps1");
     let links = include_str!("../../src/update/shortcut.ps1");
     let state = run(cmd
-        .env("RELAY_LOGIN_EXE", exe)
+        // The shell expands DOS aliases (e.g. RUNNER~1) when it stores the target.
+        .env("RELAY_LOGIN_EXE", exe.canonicalize()?)
         .env("RELAY_LOGIN_ACTION", action)
         .arg(format!(
             "{links}\n& {{\n{script}\n}} {folder} $env:RELAY_LOGIN_EXE $env:RELAY_LOGIN_ACTION"
@@ -304,7 +307,8 @@ mod tests {
             fs::File::create_new(&old).unwrap();
             let dir = root.clone();
             let action = move |moved: bool, action: &str| {
-                shortcut(if moved { &exe } else { &old }, action, Some(&dir)).unwrap()
+                shortcut(if moved { &exe } else { &old }, action, Some(&dir))
+                    .unwrap_or_else(|e| panic!("shortcut {action}, moved={moved}: {e}"))
             };
             (root.join("Praxis Relay.lnk"), action)
         };
