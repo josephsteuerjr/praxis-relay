@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          - runner: macos-26
             arch: arm64
           - runner: macos-26-intel
             arch: x86_64
@@ -90,7 +90,9 @@ jobs:
           retention-days: 7
   universal:
     needs: native
-    runs-on: macos-15
+    # The native arm64 job already exercises Apple Silicon. Package on Intel
+    # so a second ARM allocation is not required for the Universal DMG.
+    runs-on: macos-26-intel
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
