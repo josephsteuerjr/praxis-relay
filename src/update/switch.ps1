@@ -14,6 +14,7 @@ $added = @()
 $docs = @()
 $links = @()
 $targets = @{}
+$desktop = $null
 $reopen = $false
 $clean = $false
 
@@ -34,7 +35,7 @@ function Verify($path, $expected) {
     $stream = [IO.File]::OpenRead($path)
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
-        if ([Convert]::ToBase64String($sha.ComputeHash($stream)) -cne $expected) {
+        if ([BitConverter]::ToString($sha.ComputeHash($stream)).Replace('-', '') -ine $expected) {
             throw "Не совпадает SHA-256: $path"
         }
     } finally { $stream.Dispose(); $sha.Dispose() }
@@ -50,20 +51,30 @@ function Launch($path, $arguments, $result, $ready) {
     [Diagnostics.Process]::Start($info)
 }
 function Redirect-Links {
-    $shell = New-Object -ComObject WScript.Shell
     $folders = @([Environment]::GetFolderPath('Startup'), [Environment]::GetFolderPath('DesktopDirectory'),
         [Environment]::GetFolderPath('Programs'), $dir)
     foreach ($folder in $folders) {
         if (![IO.Directory]::Exists($folder)) { continue }
         foreach ($file in [IO.Directory]::GetFiles($folder, '*.lnk')) {
             if ([IO.File]::GetAttributes($file) -band [IO.FileAttributes]::ReparsePoint) { continue }
-            $link = $shell.CreateShortcut($file)
+            try { $link = [RelayLink]::new($file,$true) } catch { continue }
             $target = $link.TargetPath
-            if ($target -and $targets.ContainsKey($target)) {
+            if (!$target) { continue }
+            $next = $targets[$target]
+            # Only repair a stale login link owned by this app in this folder.
+            # Arbitrary shortcuts to other copies stay pinned to those copies.
+            if (!$next -and $desktop -and $folder -eq $folders[0] -and
+                [IO.Path]::GetFileName($file) -eq 'Praxis Relay.lnk' -and
+                $link.Description -ceq 'Praxis Relay (app.praxis.relay)' -and !$link.Arguments -and
+                [IO.Path]::GetDirectoryName($target) -eq $dir -and
+                [IO.Path]::GetFileName($target) -match '^praxis-relay-desktop(?:-[0-9]+\.[0-9]+\.[0-9]+)?\.exe$') {
+                $next = $desktop
+            }
+            if ($next -and $target -ne $next) {
                 $script:links += @{ link = $link; old = $target }
-                $link.TargetPath = $targets[$target]
+                $link.TargetPath = $next
                 $link.Save()
-                if ($shell.CreateShortcut($file).TargetPath -ne $targets[$target]) {
+                if ([RelayLink]::new($file,$true).TargetPath -ne $next) {
                     throw "Не удалось обновить ярлык: $file"
                 }
             }
@@ -82,11 +93,8 @@ try {
     $null = $parent.Handle # bind this particular process before acknowledging it
     Check-Path $stage
     $update = Exclusive $p.update
-    $passport = [IO.Path]::Combine($dir, 'BUILD-PASSPORT.json')
-    if ([IO.File]::Exists($passport)) {
-        Check-Path $passport
-        $installed = [IO.File]::ReadAllText($passport) | ConvertFrom-Json
-        if ([version]$installed.version -gt [version]$p.version) { throw 'Уже установлена более новая версия' }
+    foreach ($item in $p.files) {
+        if ($item.before) { Verify ([IO.Path]::Combine($dir, $item.dest)) $item.before }
     }
     if ($gui) {
         [IO.File]::WriteAllText($ack, 'ready')
@@ -95,6 +103,7 @@ try {
         $reopen = $true
     }
     $run = Exclusive $p.run
+    if ($p.retained) { Verify ([IO.Path]::Combine($dir, $p.retained.name)) $p.retained.sha256 }
     foreach ($item in $p.files) {
         $source = [IO.Path]::Combine($stage, $item.src)
         $dest = [IO.Path]::Combine($dir, $item.dest)
@@ -103,7 +112,8 @@ try {
         if (!$item.old) { continue }
         $previous = [IO.Path]::Combine($dir, $item.old)
         Check-Path $previous
-        $targets[$previous] = $dest
+        if ($previous -ne $dest) { $targets[$previous] = $dest }
+        if ($item.src -eq 'praxis-relay-desktop.exe') { $desktop = $dest }
         if (![IO.File]::Exists($dest)) {
             [IO.File]::Move($source, $dest)
             $added += $dest
@@ -118,20 +128,23 @@ try {
         if ($item.old) { continue }
         $source = [IO.Path]::Combine($stage, $item.src)
         $dest = [IO.Path]::Combine($dir, $item.dest)
-        $backup = [IO.Path]::Combine($stage, $item.src + '.old')
-        if ([IO.File]::Exists($dest)) { [IO.File]::Replace($source, $dest, $backup) }
-        else { [IO.File]::Move($source, $dest) }
-        $docs += @{ path = $dest; backup = $backup }
+        $backup = [IO.Path]::Combine($stage, $item.dest + '.old')
+        Verify $dest $item.before
+        [IO.File]::Replace($source, $dest, $backup)
+        $docs += @{ path = $dest; backup = $backup; hash = $item.hash }
+        # If someone edited between Verify and Replace, restore their bytes.
+        Verify $backup $item.before
     }
     Redirect-Links
     if ($gui) {
         $run.Dispose(); $run = $null
         $token = [IO.Path]::GetFileName($marker).Substring('.relay-ready-'.Length)
-        $window = Launch $targets[$old] $p.mode "Установлена версия $($p.version)." $token
+        $launch = if ($targets.ContainsKey($old)) { $targets[$old] } else { $old }
+        $window = Launch $launch $p.mode "Установлена версия $($p.version)." $token
         $timer = [Diagnostics.Stopwatch]::StartNew()
         while ($true) {
             if ($window.HasExited) { throw 'Новое окно закрылось при запуске' }
-            if ([IO.File]::Exists($marker) -and [IO.File]::ReadAllText($marker) -ceq $p.version) { break }
+            if ([IO.File]::Exists($marker) -and [IO.File]::ReadAllText($marker) -ceq $p.ready) { break }
             if ($timer.Elapsed.TotalSeconds -ge 45) { throw 'Окно не подтвердило запуск' }
             Start-Sleep -Milliseconds 150
         }
@@ -146,8 +159,9 @@ try {
         if (!$run -and ($links.Count + $docs.Count + $added.Count)) { $run = Exclusive $p.run }
         foreach ($entry in $links) { $entry.link.TargetPath = $entry.old; $entry.link.Save() }
         foreach ($doc in $docs) {
-            if ([IO.File]::Exists($doc.backup)) { [IO.File]::Replace($doc.backup, $doc.path, $doc.backup + '.failed') }
-            else { [IO.File]::Delete($doc.path) }
+            Verify $doc.path $doc.hash
+            [IO.File]::Replace($doc.backup, $doc.path, $doc.backup + '.failed')
+            Verify ($doc.backup + '.failed') $doc.hash
         }
         foreach ($file in $added) { [IO.File]::Delete($file) }
     } catch {

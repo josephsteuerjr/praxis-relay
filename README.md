@@ -95,7 +95,7 @@ vision and tool capable model with `--model ID`. See the
 **First upgrade from 1.2.0 or earlier** — download the matching package from
 [GitHub Releases](https://github.com/josephsteuerjr/praxis-relay/releases/latest)
 once, verify its SHA-256 against `SHA256SUMS`, wait for requests to finish and
-quit the old process. Extract the Windows ZIP (both executables) or the contents
+quit the old process. Extract the Windows ZIP without the `-portable` suffix (both executables) or the contents
 of the Unix headless folder over the old program files. Keep `local_auth` and
 any `RELAY_AUTH_DIR` override intact. Use the normal installer for managed apps.
 
@@ -131,7 +131,7 @@ filenames and may leave a `.relay-previous-*` backup. Starting with the new
 updater, a separate Windows PowerShell process switches to versioned executables
 in the same directory. It keeps the old programs until launch checks succeed.
 After an interruption, repeat the update: the verified download can be reused;
-a damaged cache is discarded. Update custom scripts to use the new EXE names.
+a damaged cache is discarded. Update custom scripts to use the new EXE names. Shortcuts pointing directly to the replaced programs are updated in the current user’s Startup, Desktop and Programs folders and beside the EXEs, not inside subfolders. Check pinned shortcuts yourself. Modified documents are preserved; for a standalone EXE, get the documentation from the release archive.
 Keep your profile in place. Do not mix releases in one folder by hand.
 
 For independent verification, the Ed25519 public key (raw, Base64) is

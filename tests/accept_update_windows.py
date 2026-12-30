@@ -144,6 +144,17 @@ def run(tmp):
     current = folder/f'praxis-relay-desktop-{VERSION}.exe'
     (folder/EXE).rename(current)
     (folder/CLI).rename(folder/f'praxis-relay-headless-{VERSION}.exe')
+    # Keep a complete, matching passport for the disposable test build.
+    with zipfile.ZipFile(candidate/(stem+'-portable.zip')) as z:
+        passport = json.loads(z.read('BUILD-PASSPORT.json'))
+        for row in passport['files']:
+            path = folder/row['name']
+            if path.suffix == '.exe':
+                row.update(bytes=path.stat().st_size, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+            else:
+                path.write_bytes(z.read(row['name']))
+    (folder/'BUILD-PASSPORT.json').write_text(json.dumps(passport))
+    (folder/'README.md').write_bytes(b'local documentation')
     auth = folder/'local_auth'
     auth.mkdir()
     settings = {'auto_check_updates': False, 'download_updates': True, 'notify_updates': False,
@@ -156,6 +167,7 @@ def run(tmp):
     single.mkdir()
     for name in [CLI, EXE]:
         shutil.copyfile(current if name == EXE else folder/f'praxis-relay-headless-{VERSION}.exe', single/name)
+    (single/'README.md').write_bytes(b'unrelated')
     partial = tmp/'cli.zip'
     with zipfile.ZipFile(archive) as a, zipfile.ZipFile(partial, 'w') as z:
         passport = json.loads(a.read('BUILD-PASSPORT.json'))
@@ -167,6 +179,8 @@ def run(tmp):
     wait(lambda: not (single/CLI).exists())
     assert (single/EXE).read_bytes() == current.read_bytes()
     assert (single/f'praxis-relay-headless-{NEXT}.exe').read_bytes() == (new/CLI).read_bytes()
+    assert (single/'README.md').read_bytes() == b'unrelated'
+    assert not (single/'BUILD-PASSPORT.json').exists()
     print('Single CLI switch preserved Desktop', flush=True)
     source = tmp/'second'
     env = feed(source, archive, NEXT)
@@ -178,7 +192,7 @@ def run(tmp):
     link = Path(ps("[Environment]::GetFolderPath('Startup','DoNotVerify')"))/'Praxis Relay.lnk'
     assert not link.exists()
     def linked_to(path):
-        actual = ps("$s=New-Object -ComObject WScript.Shell; $p=Join-Path ([Environment]::GetFolderPath('Startup','DoNotVerify')) 'Praxis Relay.lnk'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; $l=$s.CreateShortcut($p); $l.TargetPath; $l.WorkingDirectory").lstrip('\ufeff').splitlines()
+        actual = ps("$s=New-Object -ComObject Shell.Application; $p=Join-Path ([Environment]::GetFolderPath('Startup','DoNotVerify')) 'Praxis Relay.lnk'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; $l=$s.Namespace([IO.Path]::GetDirectoryName($p)).ParseName('Praxis Relay.lnk').GetLink(); $l.Path; $l.WorkingDirectory").lstrip('\ufeff').splitlines()
         return list(map(Path, actual)) == [path, path.parent]
     new_gui = folder/f'praxis-relay-desktop-{NEXT}.exe'
     new_cli = folder/f'praxis-relay-headless-{NEXT}.exe'
@@ -213,6 +227,9 @@ def run(tmp):
             child.terminate()
             child.wait(timeout=20)
             time.sleep(2)
+            # The shell may already have moved both files before a power cut.
+            shutil.copyfile(new/CLI, new_cli)
+            shutil.copyfile(new/EXE, new_gui)
             child, page = open_window()
             assert (source/'checks').read_bytes() == b'xx'
             assert call('relay_update', 'check')['version'] == NEXT
@@ -226,6 +243,14 @@ def run(tmp):
             status = json.loads(sp.check_output([new_cli, 'status'], env=env, timeout=30))
             assert status['version'] == NEXT and status['running'] and status['port'] == settings['port']
             assert (auth/'api-key.txt').read_bytes() == key and (auth/'marker').read_bytes() == b'preserve'
+            assert (folder/'README.md').read_bytes() == b'local documentation'
+            passport = json.loads((folder/'BUILD-PASSPORT.json').read_bytes())
+            listed = {row['name'] for row in passport['files']}
+            assert passport['version'] == NEXT and {new_gui.name, new_cli.name} <= listed
+            assert 'README.md' not in listed
+            for row in passport['files']:
+                data = (folder/row['name']).read_bytes()
+                assert len(data) == row['bytes'] and hashlib.sha256(data).hexdigest() == row['sha256']
             prefs = json.loads((auth/'settings.json').read_bytes())
             for field in ['auto_check_updates', 'download_updates', 'notify_updates', 'auto_start_api']:
                 assert prefs[field] == settings[field] == status['settings'][field]

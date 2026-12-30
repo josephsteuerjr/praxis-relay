@@ -88,11 +88,12 @@ fn shortcut(exe: &Path, action: &str, test_dir: Option<&Path>) -> io::Result<Ent
     // Only the two constant folder expressions above become code. Even paths
     // containing quotes, dollar signs or non-ASCII text travel as data.
     let script = include_str!("integration/startup.ps1");
+    let links = include_str!("../../src/update/shortcut.ps1");
     let state = run(cmd
         .env("RELAY_LOGIN_EXE", exe)
         .env("RELAY_LOGIN_ACTION", action)
         .arg(format!(
-            "& {{\n{script}\n}} {folder} $env:RELAY_LOGIN_EXE $env:RELAY_LOGIN_ACTION"
+            "{links}\n& {{\n{script}\n}} {folder} $env:RELAY_LOGIN_EXE $env:RELAY_LOGIN_ACTION"
         )))?;
     match state.as_str() {
         "current" => Ok(Entry::Current),
@@ -339,7 +340,7 @@ mod tests {
             fs::remove_dir(&file).unwrap();
             // A valid but unrelated shortcut with the very same display name.
             run(powershell().unwrap().env("RELAY_TEST_LINK", &file).arg(
-                "$ErrorActionPreference = 'Stop'; $s = New-Object -ComObject WScript.Shell; $l = $s.CreateShortcut($env:RELAY_TEST_LINK); $l.TargetPath = [Environment]::SystemDirectory; $l.Save()",
+                concat!(include_str!("../../src/update/shortcut.ps1"), "\n$ErrorActionPreference = 'Stop'; $l = [RelayLink]::new($env:RELAY_TEST_LINK,$false); $l.TargetPath = [Environment]::SystemDirectory; $l.Save()"),
             )).unwrap();
             let foreign = fs::read(&file).unwrap();
             assert_eq!(change(true, "repair"), OCCUPIED);

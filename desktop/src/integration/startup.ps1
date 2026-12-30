@@ -13,7 +13,7 @@ $path = [IO.Path]::Combine($Folder, 'Praxis Relay.lnk')
 $description = 'Praxis Relay (app.praxis.relay)'
 $desktop = '^praxis-relay-desktop(-[0-9]+\.[0-9]+\.[0-9]+)?\.exe$'
 if ([IO.Path]::GetFileName($Exe) -notmatch $desktop) { return 'unsupported' }
-$shell = New-Object -ComObject WScript.Shell
+
 
 function Read-Entry([string]$file) {
     try { $item = Get-Item -LiteralPath $file -Force }
@@ -21,7 +21,7 @@ function Read-Entry([string]$file) {
     if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         return 'occupied'
     }
-    $link = $shell.CreateShortcut($file)
+    try { $link = [RelayLink]::new($file, $true) } catch { return 'occupied' }
     if ($link.Description -cne $description -or $link.Arguments -or
         [IO.Path]::GetFileName($link.TargetPath) -notmatch $desktop) { return 'occupied' }
     if ([string]::Equals($link.TargetPath, $Exe, [StringComparison]::OrdinalIgnoreCase)) {
@@ -38,7 +38,7 @@ if ($Action -eq 'disable' -and $before -eq 'current') {
     [void][IO.Directory]::CreateDirectory($Folder)
     $stage = [IO.Path]::Combine($Folder, ([guid]::NewGuid().ToString() + '.lnk'))
     try {
-        $link = $shell.CreateShortcut($stage)
+        $link = [RelayLink]::new($stage, $false)
         $link.TargetPath = $Exe
         $link.WorkingDirectory = [IO.Path]::GetDirectoryName($Exe)
         $link.Description = $description

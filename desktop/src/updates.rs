@@ -292,13 +292,21 @@ impl Updates {
                 return Ok(false);
             }
         }
-        let prepared = match update::fetch(Some(&version), &report)
+        let still_allowed =
+            async { !background || should_download(&relay.preferences().await, offer.deferred) };
+        let prepared = match update::fetch_if(Some(&version), &report, still_allowed)
             .await
             .map_err(|e| format!("{e:#}"))?
         {
             update::State::Ready(p) if p.version == version => p,
             update::State::Info(message) => {
                 self.no_offer(app, message);
+                return Ok(false);
+            }
+            update::State::Available(v, notes, portable) if background => {
+                self.change(app, true, |view| {
+                    view.available(&self.profile, &v, notes, portable)
+                });
                 return Ok(false);
             }
             _ => return Err("Выпуск изменился. Проверьте обновления заново.".into()),

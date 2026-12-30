@@ -41,7 +41,8 @@ window.__TAURI__ = {
       if(args.op==='models') return {source:'live',models:[],data:[]};
       if(args.op==='update_ready') return '';
       if(args.op==='configure') {
-        if(window.failSave) throw 'Не удалось сохранить настройки.';
+        if(window.holdSave) await window.holdSave;
+        if(window.failSave && 'auto_check_updates' in args.settings) throw 'Не удалось сохранить настройки.';
         Object.assign(fixture.settings,args.settings);
       } else if(args.op!=='status') throw new Error(args.op);
       return structuredClone(fixture);
@@ -145,14 +146,39 @@ def check(browser, theme, scale, width, height, out):
     master.scroll_into_view_if_needed()
     el('#open-update-data').scroll_into_view_if_needed()
     inspect('preferences', '#update-preferences')
-    js('window.failSave=true')
+    # Tray details can open while configure is in flight. A duplicate change
+    # and a successful save of a different path must not erase the failure.
+    js('window.failSave=true; window.holdSave=new Promise(r=>window.finishSave=r); void 0')
     master.click()
+    master.dispatch_event('change')
+    click('[data-setting=start_in_tray]')
+    js("emit('update-details','update')")
+    click('#install-update')
+    expect(el('#install-update')).to_be_disabled()
+    assert not any(a['action']=='install' for a in actions())
+    js('finishSave()')
+    expect(el('#release-status')).to_contain_text('Не все настройки сохранены')
+    assert js('fixture.settings.auto_check_updates && fixture.settings.start_in_tray')
+    assert js("calls.filter(([cmd,a])=>a?.op==='configure' && 'auto_check_updates' in a.settings).length") == 2
     expect(master).to_be_checked()
     expect(el('#save-state')).to_have_text('Не сохранено')
+    inspect('unsaved', '#update-dialog')
+    set_update({'message':'Обновление готово.'})
+    click('#install-update')
+    expect(el('#release-status')).to_contain_text('Не все настройки сохранены')
+    assert not any(a['action']=='install' for a in actions())
+    click('#keep-saved-settings')
+    click('#close-update')
+    js("emit('update-details','update')")
+    click('#install-update')
+    expect(el('#keep-saved-settings')).not_to_be_checked()
+    assert not any(a['action']=='install' for a in actions())
+    click('#close-update')
     js('window.failSave=false')
     for key in ('notify_updates', 'download_updates', 'auto_check_updates'):
         click(f'[data-setting={key}]')
         assert js(f'fixture.settings.{key}===false')
+    expect(el('#save-state')).to_have_text('Сохранено')
     expect(el('[data-setting=notify_updates]')).to_be_disabled()
     click('#open-update-data')
     assert actions()[-1] == {'action':'check','version':None}
@@ -195,6 +221,22 @@ def check(browser, theme, scale, width, height, out):
     click('#banner-action')
     expect(el('#update-dialog')).to_be_visible()
     assert len([a for a in actions() if a['action']=='install']) == 1
+    click('#close-update')
+    click('[data-page=settings]')
+    click('[data-settings-tab=behavior]')
+    js('window.failSave=true')
+    master.click()
+    expect(master).not_to_be_checked()
+    js("emit('update-details','update')")
+    click('#install-update')
+    expect(el('#keep-saved-settings')).to_be_visible()
+    assert len([a for a in actions() if a['action']=='install']) == 1
+    click('#keep-saved-settings')
+    click('#install-update')
+    assert actions()[-1] == {'action':'install','version':'1.8.0'}
+    assert not js('fixture.settings.auto_check_updates')
+    js('finishInstall()')
+    expect(el('#install-update')).to_be_enabled()
     assert not errors, errors
     print('OK', theme, scale, width, height)
     context.close()

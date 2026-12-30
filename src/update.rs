@@ -364,6 +364,16 @@ pub enum State {
 /// `None` checks metadata only. `Some(version)` prepares the selected package
 /// without applying it; the CLI uses `Some("")` for the latest stable version.
 pub async fn fetch(install: Option<&str>, progress: &(dyn Fn(String) + Sync)) -> Result<State> {
+    fetch_if(install, progress, std::future::ready(true)).await
+}
+
+/// Consult the current background policy after the network round trips for
+/// release metadata. A manual request always passes `ready(true)`.
+pub async fn fetch_if(
+    install: Option<&str>,
+    progress: &(dyn Fn(String) + Sync),
+    allow_package: impl std::future::Future<Output = bool>,
+) -> Result<State> {
     let client = reqwest::Client::builder()
         .user_agent(concat!("Praxis-Relay/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
@@ -405,7 +415,14 @@ pub async fn fetch(install: Option<&str>, progress: &(dyn Fn(String) + Sync)) ->
     let manifest = get(&client, url("UPDATE.json"), MAX_MANIFEST, None).await?;
     let signature = get(&client, url("UPDATE.json.sig"), 64, None).await?;
     let (asset, notes) = verify(&manifest, &signature, v, &name)?;
-    let Some(want) = install else {
+    #[cfg(windows)]
+    if windows::companion_updated(&std::env::current_exe()?.canonicalize()?, v)? {
+        return Ok(State::Info(format!(
+            "Комплект {v} уже установлен. Версия этого компонента: {VERSION}."
+        )));
+    }
+    let allowed = install.is_some() && allow_package.await;
+    let Some(want) = install.filter(|_| allowed) else {
         return Ok(State::Available(
             v.into(),
             release_notes(notes.as_deref(), latest.body.as_deref()),

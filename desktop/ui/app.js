@@ -53,6 +53,7 @@ let state = null,
   saveQueue = Promise.resolve();
 const systemTheme = matchMedia("(prefers-color-scheme: dark)");
 const drafts = new Map(),
+  failedSaves = new Set(),
   inputTimers = new Map();
 function problem(error) {
   const raw = String(error);
@@ -478,9 +479,14 @@ async function refreshQuotas() {
   for (const account of state.accounts.filter((a) => a.configured))
     await action("limits", account.slot);
 }
+function saveStatus() {
+  $("save-state").textContent = failedSaves.size ? "Не сохранено"
+    : settingsPending || inputTimers.size ? "Сохраняем…" : "Сохранено";
+}
 function saveSetting(path, value) {
   settingsPending++;
-  $("save-state").textContent = "Сохраняем…";
+  resetSaveConsent();
+  saveStatus();
   const keys = path.split("."),
     patch = {};
   let cursor = patch;
@@ -490,18 +496,19 @@ function saveSetting(path, value) {
   });
   saveQueue = saveQueue.then(async () => {
     try {
-      notice("");
+      if (!failedSaves.size) notice("");
       const next = await invoke("configure", null, null, patch);
       if (drafts.get(path) === value) drafts.delete(path);
       render(next);
-      $("save-state").textContent = "Сохранено";
+      if (failedSaves.delete(path) && !failedSaves.size) notice("");
     } catch (error) {
+      failedSaves.add(path);
       notice(String(error));
       if (typeof value === "boolean" && drafts.get(path) === value) drafts.delete(path);
       if (state) syncSettings();
-      $("save-state").textContent = "Не сохранено";
     } finally {
       settingsPending--;
+      saveStatus();
     }
   });
 }
@@ -524,14 +531,17 @@ function commitInput(input) {
     .reduce((o, k) => o?.[k], state.settings);
   if (saved === value && !settingsPending) {
     drafts.delete(input.dataset.setting);
+    if (failedSaves.delete(input.dataset.setting) && !failedSaves.size) notice("");
+    saveStatus();
     return;
   }
   drafts.set(input.dataset.setting, value);
   saveSetting(input.dataset.setting, value);
 }
 async function flushSettings() {
+  // Switches are already queued on change. Replaying them can mask a failed save.
   for (const input of document.querySelectorAll(
-    "input[data-setting],textarea[data-setting]",
+    "input[data-setting]:not([type=checkbox]),textarea[data-setting]",
   )) {
     if (drafts.has(input.dataset.setting)) commitInput(input);
   }
@@ -551,12 +561,12 @@ document.addEventListener("input", (event) => {
   )
     return;
   drafts.set(input.dataset.setting, input.value);
-  $("save-state").textContent = "Сохраняем…";
   clearTimeout(inputTimers.get(input));
   inputTimers.set(
     input,
     setTimeout(() => commitInput(input), 500),
   );
+  saveStatus();
 });
 document.addEventListener("click", async (event) => {
   const b = event.target.closest("button");
@@ -624,12 +634,29 @@ $("open-update-data").onclick = () => {
   showSetting("data", "check-update");
   $("check-update").click();
 };
+// Rolled-back switches no longer have a draft. Require an explicit choice even
+// if a later save of another setting succeeded or a native status replaced the error.
+const saveConsent = document.createElement("label");
+saveConsent.className = "check-row";
+saveConsent.innerHTML = '<span>Оставить прежние значения несохранённых настроек</span><input type="checkbox" id="keep-saved-settings">';
+$("release-status").after(saveConsent);
+function resetSaveConsent() {
+  saveConsent.hidden = true;
+  $("keep-saved-settings").checked = false;
+}
+resetSaveConsent();
+$("update-dialog").addEventListener("close", resetSaveConsent);
 const updates = bindUpdates({
   toast,
   async beforeInstall() {
     await flushSettings();
     if (!state || busy || settingsPending || drafts.size || state.login.pending)
       throw new Error("Сначала заверши вход, сохрани настройки и дождись окончания текущего действия.");
+    if (failedSaves.size && !$("keep-saved-settings").checked) {
+      saveConsent.hidden = false;
+      throw new Error("Не все настройки сохранены. Повтори изменения в настройках или подтверди прежние значения.");
+    }
+    resetSaveConsent();
   },
 });
 let firstRender = true;
