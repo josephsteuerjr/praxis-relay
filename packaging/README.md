@@ -41,8 +41,10 @@ The system UCRT is documented by [Microsoft](https://learn.microsoft.com/en-us/c
 
 The desktop uses system WebKit: WKWebView on macOS and WebKitGTK 4.1 on Linux.
 DEB/RPM dependency metadata installs the GTK/WebKit/AppIndicator runtime.
-Python 3.10+ with SSL is needed only for browser sign-in. Native device-code
-sign-in and serving requests do not require Python.
+Browser sign-in requires Python 3.10+ with SSL. Native device-code sign-in,
+chat and dictation do not require Python. The optional Codex voice catalog
+and synthesis use a separate bridge (Python 3.12 and native Codex CLI 0.180.0)
+from the matching source tag. The installers do not include it.
 Finder launches probe Python.org and Homebrew installation locations directly.
 The headless program has no graphical runtime dependency; Linux additionally
 needs the system OpenSSL runtime and trusted CA certificates.

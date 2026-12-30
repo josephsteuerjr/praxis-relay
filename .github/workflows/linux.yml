@@ -25,7 +25,7 @@ jobs:
         run: |
           docker build -t relay-build -f packaging/Dockerfile.linux .
           mkdir -p linux-cache/registry linux-cache/target dist
-          docker run --rm --cpus=4 --memory=6g -v "$PWD:/source" -v "$PWD/linux-cache/registry:/usr/local/cargo/registry" -v "$PWD/linux-cache/target:/source/target" -e CARGO_BUILD_JOBS=4 -e RELAY_CODEX_VERSION=0.166.0 relay-build bash -ec '
+          docker run --rm --cpus=4 --memory=6g -v "$PWD:/source" -v "$PWD/linux-cache/registry:/usr/local/cargo/registry" -v "$PWD/linux-cache/target:/source/target" -e CARGO_BUILD_JOBS=4 -e RELAY_CODEX_VERSION=0.180.0 relay-build bash -ec '
             python3 -m unittest discover -s tests -p "test_*.py" -v
             cargo test --locked -- --test-threads=1
             cargo build --release --locked --bin praxis-relay-headless

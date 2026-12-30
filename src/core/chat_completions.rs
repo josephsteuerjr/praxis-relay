@@ -27,7 +27,7 @@ const CHATGPT_CODEX_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex
 /// visible at 0.144.0, gpt-6-astra carries `minimal_client_version: 0.153.0`.
 /// Fallback protocol identifier. Startup resolves the current release; an
 /// explicit RELAY_CODEX_VERSION override remains available offline.
-const CODEX_CLI_VERSION_DEFAULT: &str = "0.177.4";
+const CODEX_CLI_VERSION_DEFAULT: &str = "0.180.0";
 pub const CODEX_ORIGINATOR: &str = "codex_cli_rs";
 pub const RELAY_CODEX_VERSION_ENV: &str = "RELAY_CODEX_VERSION";
 static CODEX_CLI_VERSION_CELL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -4791,6 +4791,8 @@ mod codex_version_tests {
 
     #[test]
     fn newer_means_newer_by_numbers_not_by_text() {
+        assert_eq!(super::CODEX_CLI_VERSION_DEFAULT, "0.180.0");
+        assert!(version_is_newer("0.180.1", super::CODEX_CLI_VERSION_DEFAULT));
         assert!(version_is_newer("0.157.1", "0.153.3"));
         assert!(version_is_newer("0.153.10", "0.153.3"));
         assert!(!version_is_newer("0.153.3", "0.153.3"));

@@ -99,6 +99,7 @@ fn detect(exe: &Path) -> Result<Target> {
             let format = if path == Path::new("/usr/bin") || path == Path::new("/bin") {
                 let owner = |tool: &str, flag: &str| {
                     Command::new(tool)
+                        .env_remove("PRAXIS_VOICE_KEY")
                         .arg(flag)
                         .arg(exe)
                         .output()
@@ -476,6 +477,7 @@ fn launch(program: &Path) -> Command {
 }
 fn probe(program: &Path, v: &str) -> Result<()> {
     let mut child = launch(program)
+        .env_remove("PRAXIS_VOICE_KEY")
         .arg("--update-probe")
         .arg(v)
         .spawn()
@@ -582,7 +584,7 @@ impl Prepared {
             } else {
                 "/usr/bin/xdg-open"
             };
-            let _ = Command::new(tool).arg(&path).spawn();
+            let _ = Command::new(tool).env_remove("PRAXIS_VOICE_KEY").arg(&path).spawn();
         }
         Ok(format!(
             "Проверено и сохранено в {}. {method}",

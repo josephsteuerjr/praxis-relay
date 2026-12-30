@@ -20,6 +20,7 @@ mod core;
 pub use core::config::auth_root;
 mod local_key;
 mod video;
+mod voice;
 mod login;
 pub mod service;
 pub mod update;
@@ -109,6 +110,13 @@ impl AppState {
 
 pub async fn cli_main() -> anyhow::Result<()> {
     service::cli().await
+}
+
+fn serving_router(state: AppState, port: u16) -> Router {
+    // Voice is server-to-server only. Attach it outside the browser CORS layer
+    // and only to a real listener (never the updater's transient health probe).
+    let voice = voice::router(&state.accounts, state.api_key.as_deref(), port);
+    app_router(state).merge(voice)
 }
 
 fn app_router(app_state: AppState) -> Router {
@@ -609,7 +617,7 @@ mod tests {
     use tempfile::tempdir;
     use tower::ServiceExt;
 
-    fn write_test_account(root: &std::path::Path, slot: &str, account_id: &str) {
+    pub(crate) fn write_test_account(root: &std::path::Path, slot: &str, account_id: &str) {
         let home = root.join("accounts").join(slot);
         std::fs::create_dir_all(&home).unwrap();
         let claims = json!({"email":format!("{slot}@example.test"),"https://api.openai.com/auth":{"chatgpt_plan_type":"pro"}});

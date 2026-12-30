@@ -1,11 +1,12 @@
 # Praxis Relay
 
-Praxis Relay 1.4.2 keeps an operator's instructions file on the conservative retry and reads a clip's length from its container, so a picture track that starts late no longer cuts the end of the video away.
-Praxis Relay 1.4.1 fixed video inspection on FFmpeg 9, which removed `-vsync`.
+**1.5.0 · [Download for your platform](https://github.com/josephsteuerjr/praxis-relay/releases/tag/v1.5.0)**
+
+New: [Codex dictation and speech](#codex-voice) for local API clients. Both are off by default. Existing installations can keep using chat without any new dependencies.
 Relay supports model-directed video inspection, ten-minute audio, signed updates on demand and a
 [client guide for agents](AGENT-GUIDE.md). The relay keeps the model catalog
 dynamic. `gpt-6.3-astra` is available when supported by the active account.
-The offline Codex protocol fallback is 0.177.4. Automatic version discovery and
+The offline Codex protocol fallback is 0.180.0. Automatic version discovery and
 the explicit `RELAY_CODEX_VERSION` override remain available.
 
 A local OpenAI-compatible API backed by your ChatGPT subscription. A native
@@ -13,7 +14,7 @@ A local OpenAI-compatible API backed by your ChatGPT subscription. A native
 service for login, logout, quotas and account switching.
 
 The relay is an independent program. The displayed Codex version identifies the
-upstream protocol; Codex CLI is not an executable dependency.
+upstream protocol. Only the optional voice catalog and synthesis require Codex CLI.
 
 ## Platform downloads
 
@@ -28,6 +29,37 @@ can require approval in Privacy & Security for an Internet download. The minimum
 macOS version is 13.3. The Linux desktop uses GTK 3 and WebKitGTK 4.1; DEB/RPM
 metadata installs the runtime dependencies. Debian 12 and Fedora 44 are the
 installed-package validation targets. A headless archive needs no display.
+
+## Codex voice
+
+These are Relay-specific JSON APIs, not the OpenAI Audio API or a new desktop chat mode.
+At startup, provide a separate random `PRAXIS_VOICE_KEY` (32–256 printable ASCII
+characters without spaces, distinct from the client key). Send it only as a
+Bearer token from a trusted local client. Do not expose it to browsers. Without
+this configuration, the three voice routes return `503 voice_disabled`.
+Keep `PRAXIS_VOICE_BRIDGE_PORT` (default `5027`) different from Relay's port,
+even for dictation alone.
+
+- **Dictation** uses the active Relay subscription. `POST /v1/voice/transcribe`
+  takes `model` and `wav` (Base64 mono PCM16, 16 kHz, canonical WAV, up to 600 s)
+  and returns `text`. No CLI or bridge needed.
+- **Voice catalog and synthesis** require the optional [bridge and setup instructions](https://github.com/josephsteuerjr/praxis-relay/tree/v1.5.0/bridge),
+  available in the tagged source, not bundled in the platform packages. Use
+  Python 3.12 and the native Codex CLI 0.180.0 with a separate, clean ChatGPT
+  login. Never share a session file with Relay. `POST /v1/voice/voices` takes
+  `model` and returns `voices` and `selected`. Use the selected voice only;
+  changing the preference affects the entire ChatGPT account.
+- `POST /v1/voice/speech` takes `model`, `voice` and `text` (up to 3,000 UTF-8 bytes).
+  Codex Realtime receives the phrase. The bridge sends the audio back for
+  verification via Relay dictation, potentially on a different account. Allow
+  for both requests and their quota usage. Audio is buffered before delivery;
+  discard incomplete responses. Verification can reject valid speech and does
+  not guarantee pronunciation. See the [wire format](AGENT-GUIDE.md#voice).
+
+Allowed `model` values: `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.3-astra`.
+The client declares the model; the field neither authenticates the author nor
+selects the underlying dictation or Realtime model. Availability depends on
+account access and experimental Codex features. Only submit material you may share.
 
 ## Inspect local video
 
@@ -144,15 +176,15 @@ device, sign in and enter the code. The command waits for completion; Ctrl+C
 cancels only its own pending login. The code expires after at most 15 minutes.
 The desktop offers **Войти по коду**, with copy-code and cancel controls.
 Enable device-code login in ChatGPT security settings or workspace permissions
-first. If unavailable, choose browser sign-in. No Codex CLI is required.
+first. If unavailable, choose browser sign-in. No Codex CLI is required for Relay login.
 
 Browser sign-in (`login` without the flag) uses Python and a loopback callback
 on port 1455; a remote host needs callback forwarding for that method. Device-code
-sign-in and serving requests require neither Python nor a local browser.
+sign-in and ordinary chat requests require neither Python nor a local browser.
 
 ## Login and storage
 
-Python **3.10+** is needed only for browser login. Device-code login is native Rust. Windows discovery probes `python.exe`,
+Python **3.10+** is needed for browser login. Device-code login is native Rust. Windows discovery probes `python.exe`,
 `py -3`, then `python3.exe` and verifies a real interpreter with SSL. Microsoft
 Store aliases are rejected. `RELAY_PYTHON` is an explicit executable override;
 an invalid override is reported rather than silently ignored.
@@ -197,7 +229,7 @@ The listener always binds to loopback; do not share the key or data directory.
   Supply standard Base64 of a canonical mono PCM16 16 kHz WAV, up to 600
   seconds inclusive (9,600,000 samples). This applies to audio alone and to
   the soundtrack sent with ordered video frames. Supply up to 20 image parts
-  across the whole request. There is no MP4 upload or speech synthesis endpoint.
+  across the whole request. There is no MP4 upload. For speech see [Codex voice](#codex-voice).
 
   Check `GET /health` for `chat_limits.max_audio_seconds`, `max_request_bytes`
   and `max_image_parts`. The published 1.3.0 build has no `chat_limits` and

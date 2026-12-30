@@ -14,6 +14,7 @@ pub fn tray_available() -> bool {
         }
     }
     let available = std::process::Command::new("gdbus")
+        .env_remove("PRAXIS_VOICE_KEY")
         .args([
             "call",
             "--session",

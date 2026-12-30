@@ -160,7 +160,7 @@ impl Relay {
             let config = Arc::new(settings.config(&self.state.config));
             let mut state = self.state.clone();
             state.config = config.clone();
-            let app = app_router(state).merge(control);
+            let app = crate::serving_router(state, port).merge(control);
             private_json(&descriptor(&self.state.config.codex_home), &address)?;
             let (shutdown, receive) = tokio::sync::oneshot::channel();
             let task = tokio::spawn(async move {
@@ -447,17 +447,18 @@ impl Relay {
                 {
                     use std::os::windows::process::CommandExt;
                     std::process::Command::new("rundll32.exe")
+                        .env_remove("PRAXIS_VOICE_KEY")
                         .args(["url.dll,FileProtocolHandler", &url])
                         .creation_flags(0x08000000)
                         .spawn()?;
                 }
                 #[cfg(target_os = "macos")]
                 {
-                    std::process::Command::new("open").arg(&url).spawn()?;
+                    std::process::Command::new("open").env_remove("PRAXIS_VOICE_KEY").arg(&url).spawn()?;
                 }
                 #[cfg(all(unix, not(target_os = "macos")))]
                 {
-                    std::process::Command::new("xdg-open").arg(&url).spawn()?;
+                    std::process::Command::new("xdg-open").env_remove("PRAXIS_VOICE_KEY").arg(&url).spawn()?;
                 }
             }
             "logout" => {
