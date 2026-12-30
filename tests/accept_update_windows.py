@@ -106,7 +106,7 @@ def feed(folder, archive, version):
 
 
 def run(tmp):
-    target = tmp/'target'
+    target = ROOT/'target'
     candidate = ROOT/'candidate'
     stem = f'praxis-relay-{VERSION}-windows-x64'
     with zipfile.ZipFile(candidate/(stem+'.zip')) as a, zipfile.ZipFile(candidate/(stem+'-portable.zip')) as b:
@@ -200,13 +200,21 @@ def run(tmp):
         with sync_playwright() as pw:
             def open_window():
                 child = sp.Popen([current], cwd=folder, env=env)
+                print('Connecting to QA WebView', child.pid, flush=True)
                 def connect():
+                    assert child.poll() is None, f'Desktop exited before connection: {child.returncode}'
                     try:
                         with socket.create_connection(('127.0.0.1', cdp), 1):
                             return True
                     except OSError:
                         return False
-                wait(connect)
+                try:
+                    wait(connect, 40)
+                except AssertionError:
+                    print('Desktop:', child.poll(), 'control:', (auth/'control.json').exists(),
+                          'WebView data:', (tmp/'browser').exists(), flush=True)
+                    print(ps(f'Get-Process -Id {child.pid} | Select-Object MainWindowTitle,Responding | Out-String'))
+                    raise
                 browser = pw.chromium.connect_over_cdp(f'http://127.0.0.1:{cdp}')
                 ctx = browser.contexts[0]
                 page = ctx.pages[0] if ctx.pages else ctx.wait_for_event('page')
@@ -222,6 +230,7 @@ def run(tmp):
             assert call('relay_update', 'download', NEXT)['ready']
             assert (source/'downloads').read_bytes() == b'x'
             assert (folder/CACHE).read_bytes() == archive.read_bytes()
+            print('Startup, manual check and truncated archive OK', flush=True)
             key = (auth/'api-key.txt').read_bytes()
             # Interrupt after download, before switching. No second ZIP request.
             child.terminate()
@@ -236,7 +245,11 @@ def run(tmp):
             assert call('relay_update', 'download', NEXT)['ready']
             assert (source/'downloads').read_bytes() == b'x'
             page.evaluate('v => { window.__TAURI__.core.invoke("relay_update", {action:"install", version:v}).catch(e => console.error(e)) }', NEXT)
-            assert child.wait(timeout=90) == 0
+            try:
+                assert child.wait(timeout=90) == 0
+            except sp.TimeoutExpired:
+                print(call('relay_update', 'status'), flush=True)
+                raise
             wait(lambda: new_gui.exists() and new_cli.exists() and not current.exists())
             assert linked_to(new_gui)
             wait(lambda: not (folder/f'praxis-relay-headless-{VERSION}.exe').exists())

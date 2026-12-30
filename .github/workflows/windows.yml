@@ -68,6 +68,29 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      # Reuse the product dependencies, but never save a target built with a QA key.
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: windows-relay-${{ hashFiles('**/Cargo.lock') }}
+      - name: Ensure the WebView2 runtime is installed on Windows Server
+        shell: pwsh
+        run: |
+          function Runtime {
+            Get-ChildItem "${env:ProgramFiles(x86)}/Microsoft/EdgeWebView/Application/*/msedgewebview2.exe" -ErrorAction SilentlyContinue
+          }
+          if (!(Runtime)) {
+            $installer = "$env:RUNNER_TEMP/WebView2Setup.exe"
+            Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $installer
+            $signed = Get-AuthenticodeSignature $installer
+            if ($signed.Status -ne 'Valid' -or $signed.SignerCertificate.Subject -notmatch 'CN=Microsoft Corporation,') { throw 'Unexpected WebView2 installer signature' }
+            $p = Start-Process $installer -ArgumentList '/silent','/install' -PassThru -Wait
+            Write-Host "WebView2 setup: $($p.ExitCode)"
+          }
+          if (!(Runtime)) { throw 'WebView2 is unavailable' }
+          Runtime | Select-Object FullName
       - uses: actions/checkout@v7
         with:
           ref: bc9d5806fba3c0b69b35ae9bca1759cc1deb7d4d
