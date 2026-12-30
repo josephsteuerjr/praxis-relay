@@ -18,7 +18,6 @@ import time
 import zipfile
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
 VERSION = json.loads((ROOT / 'desktop/tauri.conf.json').read_text())['version']
@@ -44,6 +43,54 @@ def port():
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         return sock.getsockname()[1]
+
+
+def instrument_webview(tree):
+    # Drive exactly the same IPC as the UI inside the test WebView. The
+    # release runtime on Windows Server need not expose a CDP debug port.
+    # Neither this controller nor the test key enters any packaged build.
+    path = tree/'desktop/src/main.rs'
+    rust = path.read_text(encoding='utf-8')
+    assert rust.count('tauri::generate_handler![') == 1
+    rust = rust.replace('tauri::generate_handler![', 'tauri::generate_handler![qa_stage,')
+    rust += r"""
+#[tauri::command]
+fn qa_stage(result: Option<String>) -> String {
+    let feed = std::path::PathBuf::from(std::env::var_os("QA_FEED").unwrap());
+    if let Some(value) = result {
+        std::fs::write(feed.join("result.tmp"), value).unwrap();
+        std::fs::rename(feed.join("result.tmp"), feed.join("result")).unwrap();
+    }
+    std::fs::read_to_string(feed.join("stage")).unwrap_or_default()
+}
+"""
+    path.write_text(rust, encoding='utf-8')
+    with (tree/'desktop/ui/app.js').open('a', encoding='utf-8') as output:
+        output.write(r"""
+;(async function testUpdate() {
+    const ipc = window.__TAURI__.core.invoke;
+    const stage = value => ipc('qa_stage', {result: JSON.stringify(value) || null});
+    const waitFor = async name => {
+        while (await stage() !== name) await new Promise(resolve => setTimeout(resolve, 150));
+    };
+    try {
+        while (firstRender) await new Promise(resolve => setTimeout(resolve, 150));
+        const initial = await stage();
+        const login = await ipc('relay_autostart', {action: initial === 'first' ? 'enable' : 'status'});
+        await stage({login});
+        await waitFor('check');
+        const offer = await ipc('relay_update', {action:'check'});
+        await stage({offer});
+        await waitFor('download');
+        const version = offer.version;
+        const downloaded = await ipc('relay_update', {action:'download', version});
+        await stage({downloaded});
+        await waitFor('install');
+        const outcome = await ipc('relay_update', {action:'install', version});
+        if (outcome.error) await stage({error:outcome.message});
+    } catch (e) { await stage({error:String(e)}); }
+})();
+""")
 
 
 def fixture(tree, target, out, *, old=False, future=False):
@@ -140,6 +187,7 @@ def run(tmp):
     sp.run(['python', 'packaging/bundle.py', 'windows', '--binaries', new, '--out', tmp/'pack',
             '--commit', os.environ['GITHUB_SHA']], cwd=work, check=True)
     folder = tmp/"Relay [тест] & O'Neil"
+    instrument_webview(clean)
     fixture(clean, target, folder)
     current = folder/f'praxis-relay-desktop-{VERSION}.exe'
     (folder/EXE).rename(current)
@@ -184,8 +232,6 @@ def run(tmp):
     print('Single CLI switch preserved Desktop', flush=True)
     source = tmp/'second'
     env = feed(source, archive, NEXT)
-    cdp = port()
-    env['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = f'--remote-debugging-port={cdp}'
     env['WEBVIEW2_USER_DATA_FOLDER'] = str(tmp/'browser')
     def ps(cmd):
         return sp.check_output(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', cmd], encoding='utf-8').strip()
@@ -196,80 +242,71 @@ def run(tmp):
         return list(map(Path, actual)) == [path, path.parent]
     new_gui = folder/f'praxis-relay-desktop-{NEXT}.exe'
     new_cli = folder/f'praxis-relay-headless-{NEXT}.exe'
+    result = source/'result'
+    def request(name):
+        print('QA request:', name, flush=True)
+        (source/'stage').write_text(name)
+
+    def reply(field):
+        wait(lambda: result.is_file() or child.poll() is not None, 45)
+        assert result.is_file(), child.returncode
+        value = json.loads(result.read_bytes())
+        result.unlink()
+        assert field in value, value
+        return value[field]
+
     try:
-        with sync_playwright() as pw:
-            def open_window():
-                child = sp.Popen([current], cwd=folder, env=env)
-                print('Connecting to QA WebView', child.pid, flush=True)
-                def connect():
-                    assert child.poll() is None, f'Desktop exited before connection: {child.returncode}'
-                    try:
-                        with socket.create_connection(('127.0.0.1', cdp), 1):
-                            return True
-                    except OSError:
-                        return False
-                try:
-                    wait(connect, 40)
-                except AssertionError:
-                    print('Desktop:', child.poll(), 'control:', (auth/'control.json').exists(),
-                          'WebView data:', (tmp/'browser').exists(), flush=True)
-                    print(ps(f'Get-Process -Id {child.pid} | Select-Object MainWindowTitle,Responding | Out-String'))
-                    raise
-                browser = pw.chromium.connect_over_cdp(f'http://127.0.0.1:{cdp}')
-                ctx = browser.contexts[0]
-                page = ctx.pages[0] if ctx.pages else ctx.wait_for_event('page')
-                page.wait_for_function('!!window.__TAURI__?.core && !!document.querySelector("#check-update")')
-                return child, page
-            def call(op, action, version=None):
-                return page.evaluate('([op,args]) => window.__TAURI__.core.invoke(op,args)', [op, dict(action=action, version=version)])
-            child, page = open_window()
-            assert call('relay_autostart', 'enable')['enabled'] and linked_to(current)
-            assert not (source/'downloads').exists() and not (source/'checks').exists()
-            assert call('relay_update', 'check')['version'] == NEXT
-            (folder/CACHE).write_bytes(archive.read_bytes()[:215])
-            assert call('relay_update', 'download', NEXT)['ready']
+        for phase in ['first', 'repeat']:
+            request(phase)
+            child = sp.Popen([current], cwd=folder, env=env)
+            login = reply('login')
+            assert login['enabled'] and linked_to(current), login
+            if phase == 'first':
+                assert not (source/'downloads').exists() and not (source/'checks').exists()
+                (folder/CACHE).write_bytes(archive.read_bytes()[:215])
+            else:
+                assert (source/'checks').read_bytes() == b'xx'
+            request('check')
+            offer = reply('offer')
+            assert offer['version'] == NEXT, offer
+            request('download')
+            downloaded = reply('downloaded')
+            assert downloaded['ready'] and not downloaded['error'], downloaded
             assert (source/'downloads').read_bytes() == b'x'
             assert (folder/CACHE).read_bytes() == archive.read_bytes()
-            print('Startup, manual check and truncated archive OK', flush=True)
-            key = (auth/'api-key.txt').read_bytes()
-            # Interrupt after download, before switching. No second ZIP request.
-            child.terminate()
-            child.wait(timeout=20)
-            time.sleep(2)
-            # The shell may already have moved both files before a power cut.
-            shutil.copyfile(new/CLI, new_cli)
-            shutil.copyfile(new/EXE, new_gui)
-            child, page = open_window()
-            assert (source/'checks').read_bytes() == b'xx'
-            assert call('relay_update', 'check')['version'] == NEXT
-            assert call('relay_update', 'download', NEXT)['ready']
-            assert (source/'downloads').read_bytes() == b'x'
-            page.evaluate('v => { window.__TAURI__.core.invoke("relay_update", {action:"install", version:v}).catch(e => console.error(e)) }', NEXT)
-            try:
-                assert child.wait(timeout=90) == 0
-            except sp.TimeoutExpired:
-                print(call('relay_update', 'status'), flush=True)
-                raise
-            wait(lambda: new_gui.exists() and new_cli.exists() and not current.exists())
-            assert linked_to(new_gui)
-            wait(lambda: not (folder/f'praxis-relay-headless-{VERSION}.exe').exists())
-            status = json.loads(sp.check_output([new_cli, 'status'], env=env, timeout=30))
-            assert status['version'] == NEXT and status['running'] and status['port'] == settings['port']
-            assert (auth/'api-key.txt').read_bytes() == key and (auth/'marker').read_bytes() == b'preserve'
-            assert (folder/'README.md').read_bytes() == b'local documentation'
-            passport = json.loads((folder/'BUILD-PASSPORT.json').read_bytes())
-            listed = {row['name'] for row in passport['files']}
-            assert passport['version'] == NEXT and {new_gui.name, new_cli.name} <= listed
-            assert 'README.md' not in listed
-            for row in passport['files']:
-                data = (folder/row['name']).read_bytes()
-                assert len(data) == row['bytes'] and hashlib.sha256(data).hexdigest() == row['sha256']
-            prefs = json.loads((auth/'settings.json').read_bytes())
-            for field in ['auto_check_updates', 'download_updates', 'notify_updates', 'auto_start_api']:
-                assert prefs[field] == settings[field] == status['settings'][field]
-            assert prefs['labels']['primary'] == 'QA preserved'
-            assert (source/'downloads').read_bytes() == b'x'
-            print('Tauri recheck + download + interruption + restart OK', NEXT, flush=True)
+            if phase == 'first':
+                print('Startup, manual check and truncated archive OK', flush=True)
+                key = (auth/'api-key.txt').read_bytes()
+                # Interrupt after download, before switching. No second ZIP request.
+                child.terminate()
+                child.wait(timeout=20)
+                time.sleep(2)
+                shutil.copyfile(new/CLI, new_cli)
+                shutil.copyfile(new/EXE, new_gui)
+        request('install')
+        wait(lambda: child.poll() is not None or result.is_file())
+        assert not result.is_file(), result.read_bytes()
+        assert child.returncode == 0, child.returncode
+        wait(lambda: new_gui.exists() and new_cli.exists() and not current.exists())
+        assert linked_to(new_gui)
+        wait(lambda: not (folder/f'praxis-relay-headless-{VERSION}.exe').exists())
+        status = json.loads(sp.check_output([new_cli, 'status'], env=env, timeout=30))
+        assert status['version'] == NEXT and status['running'] and status['port'] == settings['port']
+        assert (auth/'api-key.txt').read_bytes() == key and (auth/'marker').read_bytes() == b'preserve'
+        assert (folder/'README.md').read_bytes() == b'local documentation'
+        passport = json.loads((folder/'BUILD-PASSPORT.json').read_bytes())
+        listed = {row['name'] for row in passport['files']}
+        assert passport['version'] == NEXT and {new_gui.name, new_cli.name} <= listed
+        assert 'README.md' not in listed
+        for row in passport['files']:
+            data = (folder/row['name']).read_bytes()
+            assert len(data) == row['bytes'] and hashlib.sha256(data).hexdigest() == row['sha256']
+        prefs = json.loads((auth/'settings.json').read_bytes())
+        for field in ['auto_check_updates', 'download_updates', 'notify_updates', 'auto_start_api']:
+            assert prefs[field] == settings[field] == status['settings'][field]
+        assert prefs['labels']['primary'] == 'QA preserved'
+        assert (source/'downloads').read_bytes() == b'x'
+        print('Tauri recheck + download + interruption + restart OK', NEXT, flush=True)
     finally:
         link.unlink(missing_ok=True)
         for path in [current, new_gui]:
