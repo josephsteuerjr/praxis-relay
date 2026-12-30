@@ -1,9 +1,11 @@
 # Praxis Relay
 
-**1.5.0 · [Download for your platform](https://github.com/josephsteuerjr/praxis-relay/releases/tag/v1.5.0)**
+**1.6.0 · [Download for your platform](https://github.com/josephsteuerjr/praxis-relay/releases/tag/v1.6.0)**
 
-New: [Codex dictation and speech](#codex-voice) for local API clients. Both are off by default. Existing installations can keep using chat without any new dependencies.
-Relay supports model-directed video inspection, ten-minute audio, signed updates on demand and a
+New: background update checks, login startup and extended Codex context metadata.
+
+[Codex dictation and speech](#codex-voice) for local API clients. Both are off by default. Existing installations can keep using chat without any new dependencies.
+Relay supports model-directed video inspection, ten-minute audio, signed updates with manual installation and a
 [client guide for agents](AGENT-GUIDE.md). The relay keeps the model catalog
 dynamic. `gpt-6.3-astra` is available when supported by the active account.
 The offline Codex protocol fallback is 0.180.0. Automatic version discovery and
@@ -43,7 +45,7 @@ even for dictation alone.
 - **Dictation** uses the active Relay subscription. `POST /v1/voice/transcribe`
   takes `model` and `wav` (Base64 mono PCM16, 16 kHz, canonical WAV, up to 600 s)
   and returns `text`. No CLI or bridge needed.
-- **Voice catalog and synthesis** require the optional [bridge and setup instructions](https://github.com/josephsteuerjr/praxis-relay/tree/v1.5.0/bridge),
+- **Voice catalog and synthesis** require the optional [bridge and setup instructions](https://github.com/josephsteuerjr/praxis-relay/tree/v1.6.0/bridge),
   available in the tagged source, not bundled in the platform packages. Use
   Python 3.12 and the native Codex CLI 0.180.0 with a separate, clean ChatGPT
   login. Never share a session file with Relay. `POST /v1/voice/voices` takes
@@ -116,9 +118,21 @@ Finder or the package manager. Embedded copies are managed by their host.
 The updater accepts a newer stable GitHub release for this repository, verifies
 `UPDATE.json.sig` against a pinned Ed25519 key and checks package length and
 SHA-256 before extraction. It replaces only named program files and documents.
-A failed launch check restores the old files. To revert manually, quit the
-program and restore the corresponding `.relay-previous-*` files, or reinstall
-the previous native package. Keep the profile and user files in place.
+
+The desktop checks at launch and every four hours, even in the tray. Under
+**Настройки → Поведение**, control checking, background downloads and system
+notifications separately. All three default to on. Manual checks remain available
+when automatic checks are disabled. Starting the app at login is opt-in and
+independent of hiding the window and starting the API.
+
+Windows: use the **-portable.zip** for new installations. The ZIP without that
+suffix keeps older updaters working. An upgrade from 1.5 still uses its old
+filenames and may leave a `.relay-previous-*` backup. Starting with the new
+updater, a separate Windows PowerShell process switches to versioned executables
+in the same directory. It keeps the old programs until launch checks succeed.
+After an interruption, repeat the update: the verified download can be reused;
+a damaged cache is discarded. Update custom scripts to use the new EXE names.
+Keep your profile in place. Do not mix releases in one folder by hand.
 
 For independent verification, the Ed25519 public key (raw, Base64) is
 `UKnzWbyUmobt+3oXBAd3K1MNQqq2qf4605cASHeLtAs=`. The 64-byte detached
@@ -126,7 +140,7 @@ signature covers the exact bytes of UPDATE.json, including the final newline.
 
 ## Desktop
 
-Run `praxis-relay-desktop.exe`. The Russian interface provides two account slots,
+Run `praxis-relay-desktop-1.6.0.exe` from the **-portable.zip** archive. The Russian interface provides two account slots,
 device-code and browser sign-in/cancellation, replacement sign-in, logout, deliberate switching,
 per-account quotas, API start/stop, port settings and session activity.
 Sign in and start the API, then copy the base URL into your client.
@@ -137,6 +151,8 @@ There is no companion console window. A failed tray initialization cannot hide
 the window and strand the running program.
 
 ## Headless
+
+On Windows use `praxis-relay-headless-1.6.0.exe` in place of `praxis-relay-headless` below. If you upgraded through 1.5.0, use the unversioned EXE names until your next upgrade.
 
 `praxis-relay-headless` has no Tauri, WebView, tray or display dependency.
 
@@ -247,6 +263,9 @@ The listener always binds to loopback; do not share the key or data directory.
   `prompt_cache_key` retains its existing behavior. Other content/tool fields
   remain strictly validated.
 - `GET /v1/models`: backend-discovered catalog with bounded caching and fallback.
+  `context_window` and `max_context_window` retain Codex values; `context_length`
+  and `meta.n_ctx_train` expose the largest positive window reported for the model.
+  This is not a guarantee of accepted prompt size. Allow room for the response.
   Optional `service_tiers` and `additional_speed_tiers` preserve the selected
   model's advertised processing capabilities. Missing metadata is unknown;
   explicit empty arrays advertise no additional tier. The desktop/headless

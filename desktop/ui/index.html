@@ -36,7 +36,7 @@
       <div class="brand">
         <div>
           <strong>praxis-relay</strong
-          ><small id="sidebar-version">v.1.1.0</small>
+          ><small id="sidebar-version"></small>
         </div>
       </div>
       <nav aria-label="Разделы">
@@ -118,7 +118,22 @@
         </div>
         <button id="cancel-login">Отменить</button>
       </div>
+      <div id="update-banner" class="banner" hidden>
+        <div>
+          <strong id="update-title" role="status"></strong>
+          <p id="update-progress" hidden></p>
+          <button class="link" data-update-details>Что нового</button>
+        </div>
+        <div class="update-actions">
+          <button data-update-later title="Скрыть эту версию. Она останется в настройках.">Позже</button>
+          <button class="primary" id="banner-action"></button>
+        </div>
+      </div>
       <section class="page" id="overview">
+        <div id="autostart-banner" class="banner" hidden>
+          <strong>В автозапуске указана другая копия реле</strong>
+          <button id="open-autostart">Настроить автозапуск</button>
+        </div>
         <div class="section-heading">
           <h2>Подключение</h2>
           <span class="muted" id="connection-state">API остановлен</span>
@@ -285,6 +300,12 @@
         >
           <div class="setting-group">
             <h2>Запуск и окно</h2>
+            <label class="check-row">
+              <span>Запускать реле при входе в систему<small id="autostart-status" role="status" tabindex="-1">Проверяем автозапуск…</small></span>
+              <input type="checkbox" id="autostart" role="switch" disabled />
+            </label>
+            <button id="repair-autostart" hidden>Привязать к этой копии</button>
+            <button id="retry-autostart" hidden>Проверить автозапуск снова</button>
             <label class="check-row"
               ><span
                 >Запускать API вместе с реле<small
@@ -308,6 +329,22 @@
               Открыть окно можно нажатием на иконку в трее или повторным
               запуском приложения.
             </p>
+          </div>
+          <div class="setting-group" id="update-preferences" tabindex="-1">
+            <h2>Обновления</h2>
+            <label class="check-row">
+              <span>Автоматически проверять обновления<small id="auto-check-hint"></small></span>
+              <input type="checkbox" data-setting="auto_check_updates" role="switch" disabled />
+            </label>
+            <label class="check-row">
+              <span>Скачивать обновления в фоне<small>Установка — только по твоему решению</small></span>
+              <input type="checkbox" data-setting="download_updates" role="switch" disabled />
+            </label>
+            <label class="check-row">
+              <span>Показывать системное уведомление<small>Один раз для каждой новой версии</small></span>
+              <input type="checkbox" data-setting="notify_updates" role="switch" disabled />
+            </label>
+            <button class="link" id="open-update-data">Проверить обновления вручную →</button>
           </div>
           <div class="setting-group">
             <h2>Подключение и подписки</h2>
@@ -432,11 +469,12 @@
         <div class="settings-panel" id="settings-data" role="tabpanel" hidden>
           <div class="setting-group">
             <h2>Обновление реле</h2>
-            <p id="update-status" role="status" style="overflow-wrap:anywhere">Проверить стабильный выпуск на GitHub. Автоматической установки нет.</p>
-            <div class="account-actions">
+            <p id="update-status" role="status">Стабильные выпуски на GitHub. Установка только вручную.</p>
+            <div class="update-actions">
               <button id="check-update">Проверить обновления</button>
-              <button class="primary" id="install-update" hidden>Обновить</button>
+              <button class="primary" id="view-update" data-update-details hidden></button>
             </div>
+            <button class="link" id="open-update-preferences">Настроить проверку и загрузку →</button>
           </div>
           <div class="setting-group">
             <h2>Хранилище и версии</h2>
@@ -467,13 +505,10 @@
           </div>
           <div class="setting-group">
             <h2>Без окна</h2>
-            <p>Отдельный headless не требует Tauri, WebView или трея.</p>
-            <pre>
-praxis-relay-headless.exe serve --headless
-praxis-relay-headless.exe status
-praxis-relay-headless.exe switch secondary
-praxis-relay-headless.exe configure patch.json</pre
-            >
+            <p>Отдельный headless не требует Tauri, WebView или трея.
+              <span id="headless-hint"></span>
+            </p>
+            <pre id="headless-commands"></pre>
             <p class="muted">
               Тот же файл настроек. Команда configure принимает JSON с
               изменяемыми полями.
@@ -482,6 +517,28 @@ praxis-relay-headless.exe configure patch.json</pre
         </div>
       </section>
     </main>
+    <dialog id="update-dialog" aria-labelledby="release-title">
+      <div class="release-header">
+        <h2 id="release-title"></h2>
+        <button id="close-update" aria-label="Закрыть" autofocus>
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 4 8 8m0-8-8 8" /></svg>
+        </button>
+      </div>
+      <div id="release-changes" tabindex="0">
+        <strong>Что нового</strong>
+        <p id="release-notes"></p>
+      </div>
+      <div id="release-body">
+        <p id="release-status" role="status"></p>
+        <p id="release-effect"></p>
+      </div>
+      <div class="update-actions">
+        <button data-update-later title="Скрыть эту версию. Она останется в настройках.">Позже</button>
+        <button id="check-again">Проверить обновления</button>
+        <button id="download-update">Только скачать</button>
+        <button class="primary" id="install-update"></button>
+      </div>
+    </dialog>
     <script type="module" src="app.js"></script>
   </body>
 </html>

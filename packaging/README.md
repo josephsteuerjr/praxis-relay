@@ -4,7 +4,7 @@ All packages contain the same shared Rust service and embedded Tauri frontend.
 `bundle.py` packages binaries already built on the target operating system; it
 does not cross-compile them or download executable dependencies.
 
-- Windows: portable ZIP, desktop and headless executables.
+- Windows: use the **-portable.zip** with versioned desktop and headless executables. The second ZIP is for existing updaters; the two contain the same programs. Desktop updates use Windows PowerShell, without elevation. Do not mix the two archives in one installation.
 - macOS: Intel x86_64, Apple Silicon arm64 and Universal `.app`/DMG packages,
   each with a headless archive. Intel is built and exercised natively on Tahoe. Universal
   packaging combines separately built Intel and Apple Silicon binaries with

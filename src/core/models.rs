@@ -649,12 +649,12 @@ pub struct Model {
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
-    /// llama.cpp spelling of `context_window`, read by local-model client lanes.
+    /// Largest positive window advertised by Codex, not necessarily its default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_length: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_context_window: Option<u64>,
-    /// `{"n_ctx_train": ...}`: the llama-cpp-python field the same lanes read first.
+    /// `{"n_ctx_train": ...}` mirrors `context_length` for llama-cpp-python clients.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meta: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

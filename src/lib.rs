@@ -792,6 +792,12 @@ mod tests {
             json!({"source": "live", "slot": "primary"})
         );
         assert_eq!(models["data"][0]["id"], model_for("acct-primary"));
+        // Clients may prefer either compatibility field over the Codex default.
+        let row = &models["data"][0];
+        assert_eq!(row["context_window"], 272000);
+        assert_eq!(row["max_context_window"], 872000);
+        assert_eq!(row["context_length"], 872000);
+        assert_eq!(row["meta"]["n_ctx_train"], 872000);
         assert_eq!(models["data"][0]["service_tiers"][0]["id"], "priority");
         assert_eq!(models["data"][0]["additional_speed_tiers"], json!(["fast"]));
         let health = get_json(&app, "/health").await;
@@ -817,6 +823,11 @@ mod tests {
         );
         assert_eq!(models["data"].as_array().unwrap().len(), 1);
         assert_eq!(models["data"][0]["id"], model_for("acct-secondary"));
+        // The new subscription gives no maximum: never retain the old one.
+        let row = &models["data"][0];
+        assert!(row.get("max_context_window").is_none());
+        assert_eq!(row["context_length"], 272000);
+        assert_eq!(row["meta"]["n_ctx_train"], 272000);
         assert_eq!(models["data"][0]["service_tiers"], json!([]));
         assert_eq!(models["data"][0]["additional_speed_tiers"], json!([]));
         let health = get_json(&app, "/health").await;

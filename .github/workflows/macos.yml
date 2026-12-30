@@ -43,6 +43,7 @@ jobs:
         run: |
           cargo build --release --locked --bin praxis-relay-headless
           cargo build --manifest-path desktop/Cargo.toml --release --locked --target-dir target
+          cargo test --manifest-path desktop/Cargo.toml --release --locked --target-dir target -- --test-threads=1
       - name: Accept actual native headless binary
         run: |
           python3 tests/accept_headless.py target/release/praxis-relay-headless

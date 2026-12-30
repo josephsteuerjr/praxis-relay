@@ -178,6 +178,23 @@ def windows(args):
         copy(args.binaries/name,out/name,True)
     docs(out);passport(out,'x86_64-pc-windows-msvc',args.commit)
 
+    # 1.3–1.5 accept exactly the original ten names. Both archives come
+    # from the same PE files; only the names and matching passport differ.
+    for suffix in ('', '-portable'):
+        archive = out.parent / f'praxis-relay-{VERSION}-windows-x64{suffix}.zip'
+        manifest = json.loads((out/'BUILD-PASSPORT.json').read_text(encoding='utf-8'))
+        with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED) as z:
+            for entry in manifest['files']:
+                src = out / entry['name']
+                if suffix and src.suffix == '.exe':
+                    entry['name'] = f'{src.stem}-{VERSION}.exe'
+                z.write(src, entry['name'])
+            z.writestr('BUILD-PASSPORT.json', json.dumps(manifest, ensure_ascii=False, indent=2)+'\n')
+        with zipfile.ZipFile(archive) as z:
+            assert len(z.namelist()) == 10 and z.testzip() is None
+            for entry in manifest['files']:
+                assert hashlib.sha256(z.read(entry['name'])).hexdigest() == entry['sha256']
+
 if __name__=='__main__':
     parser=argparse.ArgumentParser()
     parser.add_argument('platform',choices=['windows','linux','mac'])

@@ -1,5 +1,6 @@
 import { reasoningChoices } from "./reasoning-options.mjs";
 import { deviceLoginView } from "./device-login.mjs";
+import { bindUpdates, readAutostart } from "./updates.mjs";
 
 "use strict";
 const $ = (id) => document.getElementById(id);
@@ -119,6 +120,7 @@ async function windowAction(action) {
 }
 function page(id) {
   if (!titles[id]) return;
+  $("toast").hidden = true;
   currentPage = id;
   for (const node of document.querySelectorAll(".page"))
     node.hidden = node.id !== id;
@@ -140,6 +142,13 @@ function settingsTab(id) {
     tab.setAttribute("aria-selected", String(tab.dataset.settingsTab === id));
   for (const panel of document.querySelectorAll(".settings-panel"))
     panel.hidden = panel.id !== "settings-" + id;
+  if (id === "behavior") void readAutostart();
+}
+function showSetting(tab, target) {
+  page("settings");
+  settingsTab(tab);
+  $(target).focus({ preventScroll: true });
+  $(target).scrollIntoView({ block: "nearest" });
 }
 function appearance(a) {
   if (!a) return;
@@ -311,17 +320,21 @@ function syncSettings() {
   )) {
     const path = input.dataset.setting,
       value = path.split(".").reduce((o, k) => o?.[k], prefs);
-    if (document.activeElement !== input && !drafts.has(path)) {
+    if ((input.type === "checkbox" || document.activeElement !== input) && !drafts.has(path)) {
       if (input.type === "checkbox") input.checked = !!value;
       else input.value = value ?? "";
     }
     input.disabled =
+      (["download_updates", "notify_updates"].includes(path) && !prefs.auto_check_updates) ||
       overrides.includes(environment[path]) ||
       !!(
         state.instructions_file &&
         ["defaults.instructions_mode", "defaults.instructions"].includes(path)
       );
   }
+  $("auto-check-hint").textContent = prefs.auto_check_updates
+    ? "При запуске и затем каждые четыре часа, даже в трее"
+    : "Проверка только вручную. Фоновая загрузка и уведомления приостановлены.";
   syncReasoningChoices();
   $("environment-note").hidden = !overrides.length;
   $("environment-note").textContent =
@@ -339,6 +352,13 @@ function render(next) {
   const previousPending = state?.login?.pending;
   state = next;
   if (initial) {
+    const windows = state.platform === "windows";
+    const cli = windows ? `.\\praxis-relay-headless-${state.version}.exe` : "praxis-relay-headless";
+    $("headless-hint").textContent = windows
+      ? "Примеры для PowerShell из папки с программой. Если имя файла без номера версии, убери его и из команды."
+      : "Если программа не в PATH, укажи путь к ней.";
+    $("headless-commands").textContent = ["serve --headless", "status", "switch secondary", "configure patch.json"]
+      .map(command => `${cli} ${command}`).join("\n");
     void loadModelCatalog().catch(() => { modelCatalog = []; syncReasoningChoices(); });
     const startupError = state.events.find((e) =>
       e.message.startsWith("API startup failed: "),
@@ -477,6 +497,7 @@ function saveSetting(path, value) {
       $("save-state").textContent = "Сохранено";
     } catch (error) {
       notice(String(error));
+      if (typeof value === "boolean" && drafts.get(path) === value) drafts.delete(path);
       if (state) syncSettings();
       $("save-state").textContent = "Не сохранено";
     } finally {
@@ -583,6 +604,7 @@ $("reveal-key").addEventListener("click", () => {
   if (state) render(state);
 });
 document.addEventListener("keydown", (event) => {
+  if ($("update-dialog").open) return;
   if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
   const dest = { 1: "overview", 2: "accounts", 3: "activity", ",": "settings" }[
     event.key
@@ -596,47 +618,33 @@ document.addEventListener("keydown", (event) => {
     windowAction("quit");
   }
 });
-const updateStatus = $("update-status");
-const checkUpdate = $("check-update"), installUpdate = $("install-update");
-let offeredVersion = null, updating = false, firstRender = true;
-async function updateRelay(install) {
-  if (updating || (install && !offeredVersion)) return;
-  if (busy || settingsPending || state?.login?.pending || inputTimers.size) {
-    updateStatus.textContent = "Сначала завершите вход или сохранение настроек.";
-    return;
-  }
-  updating = true;
-  checkUpdate.disabled = installUpdate.disabled = true;
-  updateStatus.textContent = "Проверяю выпуск…";
-  try {
-    const result = await window.__TAURI__.core.invoke("relay_update", {
-      version: install ? offeredVersion : null,
-    });
-    offeredVersion = result.version || null;
-    updateStatus.textContent = result.message;
-    installUpdate.hidden = !offeredVersion;
-    if (offeredVersion) installUpdate.textContent = result.portable
-      ? "Установить и перезапустить" : "Скачать и открыть пакет";
-  } catch (error) {
-    updateStatus.textContent = "Не удалось обновить реле. " + String(error);
-  } finally {
-    updating = false;
-    checkUpdate.disabled = installUpdate.disabled = false;
-  }
-}
-checkUpdate.addEventListener("click", () => updateRelay(false));
-installUpdate.addEventListener("click", () => updateRelay(true));
-window.__TAURI__?.event?.listen("update-progress", ({ payload }) => {
-  updateStatus.textContent = payload;
+$("open-autostart").onclick = () => showSetting("behavior", "autostart-status");
+$("open-update-preferences").onclick = () => showSetting("behavior", "update-preferences");
+$("open-update-data").onclick = () => {
+  showSetting("data", "check-update");
+  $("check-update").click();
+};
+const updates = bindUpdates({
+  toast,
+  async beforeInstall() {
+    await flushSettings();
+    if (!state || busy || settingsPending || drafts.size || state.login.pending)
+      throw new Error("Сначала заверши вход, сохрани настройки и дождись окончания текущего действия.");
+  },
 });
+let firstRender = true;
 async function refresh() {
   try {
-    if (!busy && !settingsPending) render(await invoke("status"));
+    if (!busy && !settingsPending) {
+      const saved = saveQueue;
+      const next = await invoke("status");
+      if (saved === saveQueue && !busy) render(next);
+    }
     if (state && firstRender) {
       firstRender = false;
+      void updates.start();
       const result = await invoke("update_ready");
       if (typeof result === "string" && result) {
-        updateStatus.textContent = result;
         if (result.startsWith("Установлена")) toast(result);
         else notice(result);
       }
@@ -644,6 +652,7 @@ async function refresh() {
     const interval = state?.settings.quota_refresh_seconds;
     if (
       interval &&
+      !$("update-dialog").open &&
       state.window_visible !== false &&
       !document.hidden &&
       Date.now() - lastQuotaRefresh >= interval * 1000

@@ -235,7 +235,7 @@ aside {
   display: block;
 }
 .brand small {
-  font-size: 8px;
+  font-size: max(11px, 0.8rem);
   color: var(--muted);
   display: block;
   margin-top: 5px;
@@ -554,6 +554,121 @@ progress::-webkit-progress-value {
 .banner button {
   flex-shrink: 0;
 }
+#update-banner,
+#autostart-banner,
+.update-actions,
+.release-header {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  font-size: max(12px, 0.9rem);
+}
+#update-banner > div:first-child {
+  flex: 1 1 16rem;
+  overflow-wrap: anywhere;
+}
+#update-banner strong {
+  display: block;
+  font-size: 1rem;
+}
+#update-banner .link {
+  margin-top: 4px;
+}
+main:has(#settings-data:not([hidden])):has(#settings:not([hidden])) #update-banner {
+  display: none;
+}
+#open-update-preferences,
+#open-update-data {
+  margin-top: 12px;
+  font-size: max(12px, 0.85rem);
+}
+#update-dialog {
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: clamp(16px, 3vw, 28px);
+  width: min(570px, 92vw);
+  max-height: 88vh;
+  overflow-wrap: anywhere;
+}
+#update-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+#update-dialog::backdrop {
+  background: rgb(20 16 12 / 45%);
+}
+.release-header {
+  flex-wrap: nowrap;
+  justify-content: space-between;
+}
+#close-update {
+  display: grid;
+  place-items: center;
+  padding: 8px;
+  border: 0;
+}
+#close-update svg {
+  width: 18px;
+  height: 18px;
+}
+#release-body,
+#release-changes {
+  overflow: auto;
+  font-size: max(12px, 0.95rem);
+}
+#release-changes:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+#release-body {
+  flex-shrink: 0;
+  max-height: 28vh;
+}
+#release-body p,
+#release-notes {
+  margin: 8px 0 0;
+}
+#release-notes {
+  white-space: pre-wrap;
+}
+#release-status,
+#update-status,
+#autostart-status {
+  overflow-wrap: anywhere;
+}
+#release-status,
+#release-effect,
+#update-status,
+#update-preferences small,
+#autostart-status {
+  font-size: max(11px, 0.83rem);
+  color: color-mix(in srgb, var(--ink) 45%, var(--muted));
+}
+#release-changes:not([hidden]) + #release-body {
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+#update-dialog .update-actions {
+  justify-content: flex-end;
+}
+#update-dialog [data-update-later] {
+  margin-right: auto;
+}
+#autostart:disabled,
+#update-preferences input:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+#autostart-status.update-error,
+#update-status.update-error,
+#update-progress.update-error,
+#release-status.update-error {
+  color: var(--err);
+}
 .device-code-row {
   display: flex;
   align-items: center;
@@ -579,6 +694,9 @@ progress::-webkit-progress-value {
   margin-bottom: 20px;
 }
 #toast {
+  pointer-events: none;
+  max-width: calc(100vw - 52px);
+  overflow-wrap: anywhere;
   position: fixed;
   right: 26px;
   bottom: 24px;
@@ -860,9 +978,6 @@ body[data-motion="false"] *:after {
     gap: 8px;
   }
 
-  .brand small {
-    font-size: 0.58rem;
-  }
   nav button {
     font-size: 0.85rem;
     gap: 9px;

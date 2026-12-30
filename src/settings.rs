@@ -74,6 +74,9 @@ pub struct Settings {
     pub port: u16,
     pub auto_start_api: bool,
     pub start_in_tray: bool,
+    pub auto_check_updates: bool,
+    pub download_updates: bool,
+    pub notify_updates: bool,
     pub quota_refresh_seconds: u16,
     pub appearance: Appearance,
     pub defaults: Defaults,
@@ -85,6 +88,9 @@ impl Default for Settings {
             port: 5011,
             auto_start_api: false,
             start_in_tray: false,
+            auto_check_updates: true,
+            download_updates: true,
+            notify_updates: true,
             quota_refresh_seconds: 0,
             appearance: Appearance::default(),
             defaults: Defaults::default(),
@@ -249,6 +255,31 @@ mod tests {
             .is_err());
         assert!(original
             .patched(serde_json::json!({"defaults":{"instructions":"\0"}}))
+            .is_err());
+    }
+    #[test]
+    fn update_defaults_migrate_without_writing_and_opt_out_survives_other_edits() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let legacy = br#"{"start_in_tray":true,"auto_start_api":true}"#;
+        std::fs::write(&path, legacy).unwrap();
+        let old = Settings::load(root.path()).unwrap();
+        assert!(old.auto_check_updates && old.download_updates && old.notify_updates);
+        assert_eq!(std::fs::read(&path).unwrap(), legacy);
+        let opted_out = old
+            .patched(serde_json::json!({
+                "auto_check_updates": false, "download_updates": false, "notify_updates": false
+            }))
+            .unwrap();
+        std::fs::write(&path, serde_json::to_vec(&opted_out).unwrap()).unwrap();
+        let edited = Settings::load(root.path())
+            .unwrap()
+            .patched(serde_json::json!({"appearance":{"theme":"dark"}}))
+            .unwrap();
+        assert!(edited.start_in_tray && edited.auto_start_api);
+        assert!(!edited.auto_check_updates && !edited.download_updates && !edited.notify_updates);
+        assert!(edited
+            .patched(serde_json::json!({"auto_check_updates":"yes"}))
             .is_err());
     }
     #[test]

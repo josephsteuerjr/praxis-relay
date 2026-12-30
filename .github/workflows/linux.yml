@@ -30,6 +30,7 @@ jobs:
             cargo test --locked -- --test-threads=1
             cargo build --release --locked --bin praxis-relay-headless
             cargo build --manifest-path desktop/Cargo.toml --release --locked --target-dir target
+            cargo test --manifest-path desktop/Cargo.toml --release --locked --target-dir target -- --test-threads=1
             python3 tests/accept_headless.py target/release/praxis-relay-headless
             ffmpeg -version
             python3 tests/accept_video.py target/release/praxis-relay-headless

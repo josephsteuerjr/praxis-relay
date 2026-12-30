@@ -3,53 +3,31 @@
 use praxis_relay::{service::Relay, update};
 use serde_json::Value;
 use std::sync::Arc;
-use tauri::Emitter;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     Manager,
 };
+mod integration;
 mod platform;
+mod updates;
 use platform::show;
 
 #[tauri::command]
 async fn relay_update(
-    window: tauri::WebviewWindow,
-    relay: tauri::State<'_, Arc<Relay>>,
+    app: tauri::AppHandle,
+    action: String,
     version: Option<String>,
 ) -> Result<Value, String> {
-    let report = |message: String| {
-        let _ = window.emit("update-progress", message);
-    };
-    let result = update::fetch(version.as_deref(), &report)
-        .await
-        .map_err(|e| format!("{e:#}"))?;
-    let message = match result {
-        update::State::Info(s) => s,
-        update::State::Available(v, s, portable) => {
-            return Ok(serde_json::json!({"message":s,"version":v,"portable":portable}))
-        }
-        update::State::Ready(p) if p.native() => p.package(true).map_err(|e| format!("{e:#}"))?,
-        update::State::Ready(p) => {
-            report("Ожидаю завершения запросов…".into());
-            let start = relay
-                .drain_for_update()
-                .await
-                .map_err(|e| format!("{e:#}"))?;
-            report("Устанавливаю обновление и перезапускаю окно…".into());
-            if let Err(e) = p.handoff(start) {
-                relay
-                    .inner()
-                    .cancel_update(start)
-                    .await
-                    .map_err(|err| format!("{e:#}. {err:#}"))?;
-                return Err(format!("{e:#}"));
-            }
-            window.app_handle().exit(0);
-            "Перезапуск…".into()
-        }
-    };
-    Ok(serde_json::json!({"message":message}))
+    updates::command(&app, &action, version.as_deref()).await
+}
+
+#[tauri::command]
+async fn relay_autostart(
+    updates: tauri::State<'_, updates::Updates>,
+    action: String,
+) -> Result<Value, String> {
+    updates.autostart(action).await
 }
 
 #[tauri::command]
@@ -67,18 +45,14 @@ async fn relay_command(
             std::env::var("RELAY_UPDATE_RESULT").unwrap_or_default(),
         ));
     }
-    if op == "configure" {
-        return relay
-            .configure(settings.unwrap_or(Value::Null))
-            .await
-            .map_err(|e| format!("{e:#}"));
+    let mut value = if op == "configure" {
+        relay.configure(settings.unwrap_or(Value::Null)).await
+    } else {
+        relay.inner().command(&op, slot.as_deref(), port).await
     }
-    let mut value = relay
-        .inner()
-        .command(&op, slot.as_deref(), port)
-        .await
-        .map_err(|e| format!("{e:#}"))?;
+    .map_err(|e| format!("{e:#}"))?;
     if value.get("product").is_some() {
+        value["platform"] = Value::from(std::env::consts::OS);
         value["window_visible"] = Value::Bool(window.is_visible().unwrap_or(false));
         value["tray_available"] = Value::Bool(platform::tray_available());
     }
@@ -151,6 +125,7 @@ fn main() {
             // is occupied. An actionable startup error remains visible in the UI.
             let preferences = tauri::async_runtime::block_on(relay.preferences());
             app.manage(relay.clone());
+            let updates = updates::Updates::new(app.handle(), root)?;
             if let Some(window) = app.get_webview_window("main") {
                 #[cfg(not(target_os = "macos"))]
                 if let Some(icon) = app.default_window_icon() {
@@ -177,7 +152,17 @@ fn main() {
             let open = MenuItem::with_id(app, "open", "Открыть praxis-relay", true, None::<&str>)?;
             let quit =
                 MenuItem::with_id(app, "quit", "Выйти и остановить реле", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&open, &quit])?;
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &open,
+                    &updates.check,
+                    &updates.offer,
+                    &updates.details,
+                    &quit,
+                ],
+            )?;
+            app.manage(updates);
             let icon = app
                 .default_window_icon()
                 .cloned()
@@ -191,6 +176,7 @@ fn main() {
                 .show_menu_on_left_click(cfg!(target_os = "linux"))
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "open" => show(app),
+                    "check" | "update" | "details" => updates::tray_action(app, event.id.as_ref()),
                     "quit" => app.exit(0),
                     _ => {}
                 })
@@ -229,6 +215,7 @@ fn main() {
             } else {
                 platform::hide(app.handle())?;
             }
+            updates::schedule(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| match event {
@@ -246,6 +233,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             relay_command,
             relay_update,
+            relay_autostart,
             window_command
         ])
         .build(context);

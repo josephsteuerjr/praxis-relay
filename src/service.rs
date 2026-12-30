@@ -184,11 +184,14 @@ impl Relay {
     // Unlike a manual stop, an update must wait for every response body,
     // including slow SSE streams. Do not hold the mutex needed by control clients.
     pub async fn drain_for_update(&self) -> Result<bool> {
-        if self.login_state.lock().await.pending {
-            bail!("Сначала завершите вход");
-        }
         let server = {
             let mut running = self.running.lock().await;
+            // Serialize the pending check and transition to draining with
+            // begin_login_with_method, including requests from the CLI.
+            let _login = self.login_task.lock().await;
+            if self.login_state.lock().await.pending {
+                bail!("Сначала завершите вход");
+            }
             if self
                 .draining
                 .swap(true, std::sync::atomic::Ordering::AcqRel)
@@ -338,6 +341,9 @@ impl Relay {
     ) -> Result<()> {
         self.state.accounts.auth_home(slot)?;
         let mut task = self.login_task.lock().await;
+        if self.draining.load(std::sync::atomic::Ordering::Acquire) {
+            bail!("Устанавливается обновление");
+        }
         if task.as_ref().is_some_and(|t| !t.is_finished()) {
             bail!("A login is already in progress; finish or cancel it first");
         }
@@ -635,6 +641,11 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert!(relay.start().await.is_err());
+        relay.state.accounts.stage_next_login(
+            crate::core::catalog::test_support::staged_login("primary", "during-drain"),
+        );
+        assert!(relay.begin_login("primary").await.is_err());
+        assert!(!relay.login_state.lock().await.pending);
         assert!(!drain.is_finished());
         stream.write_all(b"{}").await.unwrap();
         let mut rest = Vec::new();
@@ -1342,9 +1353,6 @@ pub async fn cli() -> Result<()> {
         "video-read" => return crate::video::run(&args[1..]).await,
         "update-check" | "update" if args.len() == 1 => {
             return crate::update::cli(action == "update").await
-        }
-        "--apply-desktop" if args.len() == 3 && matches!(args[2].as_str(), "start" | "idle") => {
-            return crate::update::apply_desktop(&args[1], args[2] == "start")
         }
         "--update-probe" if args.len() == 2 => {
             anyhow::ensure!(args[1] == env!("CARGO_PKG_VERSION"), "Version mismatch");

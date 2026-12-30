@@ -1,0 +1,247 @@
+"""Exercise two updater generations on a disposable GitHub Windows runner.
+
+Only the test copies of the *source* updaters see the ephemeral signing key
+and the in-process file transport. They are never packaged or cached. The
+first payload is the release candidate itself, the second is a version bump.
+"""
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess as sp
+import tempfile
+import time
+import zipfile
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from playwright.sync_api import sync_playwright
+
+ROOT = Path(__file__).resolve().parents[1]
+VERSION = json.loads((ROOT / 'desktop/tauri.conf.json').read_text())['version']
+major, minor, patch = VERSION.split('.')
+NEXT = f'{major}.{minor}.{int(patch) + 1}'
+KEY = Ed25519PrivateKey.generate()
+PUBLIC = base64.b64encode(KEY.public_key().public_bytes_raw()).decode()
+EXE = 'praxis-relay-desktop.exe'
+CLI = 'praxis-relay-headless.exe'
+CACHE = '.praxis-relay-update.cache'
+
+
+def wait(test, seconds=90):
+    start = time.monotonic()
+    while time.monotonic() - start < seconds:
+        if test():
+            return
+        time.sleep(.25)
+    raise AssertionError(f'No change after {seconds}s at line {test.__code__.co_firstlineno}')
+
+
+def port():
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
+def fixture(tree, target, out, *, old=False, future=False):
+    if future:
+        for name in ['Cargo.toml', 'Cargo.lock', 'desktop/Cargo.toml', 'desktop/Cargo.lock', 'desktop/tauri.conf.json']:
+            path = tree/name
+            source = path.read_text(encoding='utf-8')
+            if name.endswith('.json'):
+                cfg = json.loads(source)
+                cfg['version'] = NEXT
+                source = json.dumps(cfg)
+            else:
+                source, n = re.subn(r'(name = "praxis-relay(?:-desktop)?"\s+version = ")' + re.escape(VERSION) + '"', rf'\g<1>{NEXT}"', source)
+                assert n == (2 if name == 'desktop/Cargo.lock' else 1)
+            path.write_text(source, encoding='utf-8')
+    else:
+        path = tree/'src/update.rs'
+        source = path.read_text(encoding='utf-8')
+        pin = 'UKnzWbyUmobt+3oXBAd3K1MNQqq2qf4605cASHeLtAs='
+        assert source.count(pin) == 1
+        source = source.replace(pin, PUBLIC)
+        # Substitute only transport, not release selection or any verification.
+        start = source.index('{', source.index('async fn get('))
+        end = source.index('\n}', start)
+        source = source[:start+1] + '''
+    let leaf = url.rsplit('/').next().unwrap();
+    let root = PathBuf::from(std::env::var_os("QA_FEED").unwrap());
+    let data = fs::read(root.join(leaf))?;
+    ensure!(data.len() <= limit, "oversize");
+    if leaf == "latest" {
+        File::options().append(true).create(true).open(root.join("checks"))?.write_all(b"x")?;
+    }
+    if leaf.ends_with(".zip") {
+        File::options().append(true).create(true).open(root.join("downloads"))?.write_all(b"x")?;
+    }
+    Ok(data)''' + source[end:]
+        path.write_text(source, encoding='utf-8')
+    out.mkdir()
+    for binary, manifest in [(CLI, 'Cargo.toml'), (EXE, 'desktop/Cargo.toml')]:
+        if old and binary == EXE:
+            continue
+        sp.run(['cargo', 'build', '--locked', '--release', '--manifest-path', manifest,
+                '--target-dir', target], cwd=tree, check=True)
+        shutil.copyfile(target/'release'/binary, out/binary)
+
+
+def feed(folder, archive, version):
+    folder.mkdir()
+    data = archive.read_bytes()
+    name = f'praxis-relay-{version}-windows-x64.zip'
+    manifest = json.dumps(dict(repository='josephsteuerjr/praxis-relay', version=version,
+                               assets={name:dict(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())},
+                               notes='Windows acceptance')).encode()
+    (folder/'latest').write_text(json.dumps(dict(tag_name='v'+version, draft=False, prerelease=False)))
+    (folder/'UPDATE.json').write_bytes(manifest)
+    (folder/'UPDATE.json.sig').write_bytes(KEY.sign(manifest))
+    (folder/name).write_bytes(data)
+    return dict(os.environ, QA_FEED=str(folder), RELAY_CODEX_VERSION='0.180.0',
+                RELAY_MODEL_DISCOVERY='off', RELAY_NO_BROWSER='1')
+
+
+def run(tmp):
+    target = tmp/'target'
+    candidate = ROOT/'candidate'
+    stem = f'praxis-relay-{VERSION}-windows-x64'
+    with zipfile.ZipFile(candidate/(stem+'.zip')) as a, zipfile.ZipFile(candidate/(stem+'-portable.zip')) as b:
+        for z in [a, b]:
+            passport = json.loads(z.read('BUILD-PASSPORT.json'))
+            assert passport['commit'] == os.environ['GITHUB_SHA'] and passport['version'] == VERSION
+            assert len(z.namelist()) == len(set(z.namelist())) == 10
+            assert {f['name'] for f in passport['files']} == set(z.namelist()) - {'BUILD-PASSPORT.json'}
+            for f in passport['files']:
+                assert hashlib.sha256(z.read(f['name'])).hexdigest() == f['sha256']
+        for name in [CLI, EXE]:
+            assert a.read(name) == b.read(name.replace('.exe', f'-{VERSION}.exe'))
+    old = tmp/'old'
+    fixture(ROOT/'prior', target, old, old=True)
+    auth = old/'local_auth'
+    auth.mkdir()
+    (auth/'marker').write_bytes(b'preserve')
+    env = feed(tmp/'first', candidate/f'praxis-relay-{VERSION}-windows-x64.zip', VERSION)
+    sp.run([old/CLI, 'update'], cwd=old, env=env, check=True, timeout=100)
+    for name in [CLI, EXE]:
+        sp.run([old/name, '--update-probe', VERSION], env=env, check=True, timeout=40)
+    assert (auth/'marker').read_bytes() == b'preserve'
+    print('Legacy CLI upgraded to packaged', VERSION, flush=True)
+
+    work = tmp/'next'
+    clean = tmp/'test-source'
+    for tree in [clean, work]:
+        shutil.copytree(ROOT, tree, ignore=shutil.ignore_patterns('.git', 'target', 'prior', 'candidate'))
+    new = tmp/'new'
+    fixture(work, target, new, future=True)
+    sp.run(['python', 'packaging/bundle.py', 'windows', '--binaries', new, '--out', tmp/'pack',
+            '--commit', os.environ['GITHUB_SHA']], cwd=work, check=True)
+    folder = tmp/"Relay [тест] & O'Neil"
+    fixture(clean, target, folder)
+    current = folder/f'praxis-relay-desktop-{VERSION}.exe'
+    (folder/EXE).rename(current)
+    (folder/CLI).rename(folder/f'praxis-relay-headless-{VERSION}.exe')
+    auth = folder/'local_auth'
+    auth.mkdir()
+    settings = {'auto_check_updates': False, 'download_updates': True, 'notify_updates': False,
+                'auto_start_api': True, 'port': port(), 'labels': {'primary': 'QA preserved'}}
+    (auth/'settings.json').write_text(json.dumps(settings))
+    (auth/'marker').write_bytes(b'preserve')
+    archive = tmp/f'praxis-relay-{NEXT}-windows-x64.zip'
+    # First switch from legacy names with a signed, CLI-only delivery.
+    single = tmp/'single'
+    single.mkdir()
+    for name in [CLI, EXE]:
+        shutil.copyfile(current if name == EXE else folder/f'praxis-relay-headless-{VERSION}.exe', single/name)
+    partial = tmp/'cli.zip'
+    with zipfile.ZipFile(archive) as a, zipfile.ZipFile(partial, 'w') as z:
+        passport = json.loads(a.read('BUILD-PASSPORT.json'))
+        passport['files'] = [f for f in passport['files'] if f['name'] != EXE]
+        for f in passport['files']:
+            z.writestr(f['name'], a.read(f['name']))
+        z.writestr('BUILD-PASSPORT.json', json.dumps(passport))
+    sp.run([single/CLI, 'update'], cwd=single, env=feed(tmp/'cli-feed', partial, NEXT), check=True, timeout=100)
+    wait(lambda: not (single/CLI).exists())
+    assert (single/EXE).read_bytes() == current.read_bytes()
+    assert (single/f'praxis-relay-headless-{NEXT}.exe').read_bytes() == (new/CLI).read_bytes()
+    print('Single CLI switch preserved Desktop', flush=True)
+    source = tmp/'second'
+    env = feed(source, archive, NEXT)
+    cdp = port()
+    env['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = f'--remote-debugging-port={cdp}'
+    env['WEBVIEW2_USER_DATA_FOLDER'] = str(tmp/'browser')
+    def ps(cmd):
+        return sp.check_output(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', cmd], encoding='utf-8').strip()
+    link = Path(ps("[Environment]::GetFolderPath('Startup','DoNotVerify')"))/'Praxis Relay.lnk'
+    assert not link.exists()
+    def linked_to(path):
+        actual = ps("$s=New-Object -ComObject WScript.Shell; $p=Join-Path ([Environment]::GetFolderPath('Startup','DoNotVerify')) 'Praxis Relay.lnk'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; $l=$s.CreateShortcut($p); $l.TargetPath; $l.WorkingDirectory").lstrip('\ufeff').splitlines()
+        return list(map(Path, actual)) == [path, path.parent]
+    new_gui = folder/f'praxis-relay-desktop-{NEXT}.exe'
+    new_cli = folder/f'praxis-relay-headless-{NEXT}.exe'
+    try:
+        with sync_playwright() as pw:
+            def open_window():
+                child = sp.Popen([current], cwd=folder, env=env)
+                def connect():
+                    try:
+                        with socket.create_connection(('127.0.0.1', cdp), 1):
+                            return True
+                    except OSError:
+                        return False
+                wait(connect)
+                browser = pw.chromium.connect_over_cdp(f'http://127.0.0.1:{cdp}')
+                ctx = browser.contexts[0]
+                page = ctx.pages[0] if ctx.pages else ctx.wait_for_event('page')
+                page.wait_for_function('!!window.__TAURI__?.core && !!document.querySelector("#check-update")')
+                return child, page
+            def call(op, action, version=None):
+                return page.evaluate('([op,args]) => window.__TAURI__.core.invoke(op,args)', [op, dict(action=action, version=version)])
+            child, page = open_window()
+            assert call('relay_autostart', 'enable')['enabled'] and linked_to(current)
+            assert not (source/'downloads').exists() and not (source/'checks').exists()
+            assert call('relay_update', 'check')['version'] == NEXT
+            (folder/CACHE).write_bytes(archive.read_bytes()[:215])
+            assert call('relay_update', 'download', NEXT)['ready']
+            assert (source/'downloads').read_bytes() == b'x'
+            assert (folder/CACHE).read_bytes() == archive.read_bytes()
+            key = (auth/'api-key.txt').read_bytes()
+            # Interrupt after download, before switching. No second ZIP request.
+            child.terminate()
+            child.wait(timeout=20)
+            time.sleep(2)
+            child, page = open_window()
+            assert (source/'checks').read_bytes() == b'xx'
+            assert call('relay_update', 'check')['version'] == NEXT
+            assert call('relay_update', 'download', NEXT)['ready']
+            assert (source/'downloads').read_bytes() == b'x'
+            page.evaluate('v => { window.__TAURI__.core.invoke("relay_update", {action:"install", version:v}).catch(e => console.error(e)) }', NEXT)
+            assert child.wait(timeout=90) == 0
+            wait(lambda: new_gui.exists() and new_cli.exists() and not current.exists())
+            assert linked_to(new_gui)
+            wait(lambda: not (folder/f'praxis-relay-headless-{VERSION}.exe').exists())
+            status = json.loads(sp.check_output([new_cli, 'status'], env=env, timeout=30))
+            assert status['version'] == NEXT and status['running'] and status['port'] == settings['port']
+            assert (auth/'api-key.txt').read_bytes() == key and (auth/'marker').read_bytes() == b'preserve'
+            prefs = json.loads((auth/'settings.json').read_bytes())
+            for field in ['auto_check_updates', 'download_updates', 'notify_updates', 'auto_start_api']:
+                assert prefs[field] == settings[field] == status['settings'][field]
+            assert prefs['labels']['primary'] == 'QA preserved'
+            assert (source/'downloads').read_bytes() == b'x'
+            print('Tauri recheck + download + interruption + restart OK', NEXT, flush=True)
+    finally:
+        link.unlink(missing_ok=True)
+        for path in [current, new_gui]:
+            # Disposable runner, exact fixture paths only.
+            sp.run(['powershell.exe','-NoProfile','-Command',
+                    'Get-Process | Where-Object { $_.Path -eq $env:QA_EXE } | Stop-Process -Force'],
+                   env=dict(os.environ, QA_EXE=str(path)), check=True)
+
+
+if __name__ == '__main__':
+    assert os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('QA_RUNNER') == 'github-hosted'
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp:
+        run(Path(temp))

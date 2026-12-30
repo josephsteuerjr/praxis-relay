@@ -28,7 +28,8 @@ jobs:
       - name: Shared Rust service tests
         run: |
           cargo test --locked -- --test-threads=1
-          node --test tests/reasoning-options.test.mjs tests/device-login.test.mjs
+      - name: Frontend contracts
+        run: node --test tests/reasoning-options.test.mjs tests/device-login.test.mjs
       - name: Build headless
         run: cargo build --release --locked --bin praxis-relay-headless
       - name: Accept actual headless process
@@ -50,10 +51,39 @@ jobs:
           retention-days: 7
       - name: Build native Tauri app
         run: cargo build --manifest-path desktop/Cargo.toml --release --locked --target-dir target
+      - name: Desktop policy and OS integration tests
+        run: cargo test --manifest-path desktop/Cargo.toml --release --locked --target-dir target -- --test-threads=1
       - name: Package portable product
         run: python packaging/bundle.py windows --out package --binaries target/release
       - uses: actions/upload-artifact@v7
         with:
           name: praxis-relay-windows-${{ github.sha }}
-          path: package/
+          path: praxis-relay-*-windows-x64*.zip
           retention-days: 7
+  upgrade:
+    needs: product
+    runs-on: windows-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: bc9d5806fba3c0b69b35ae9bca1759cc1deb7d4d
+          path: prior
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: praxis-relay-windows-${{ github.sha }}
+          path: candidate
+      - name: Test both generations of the Windows updater on a disposable machine
+        env:
+          QA_RUNNER: ${{ runner.environment }}
+          PYTHONUTF8: '1'
+        run: |
+          rustup default 1.94.1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m pip install cryptography playwright
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tests/accept_update_windows.py

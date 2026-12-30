@@ -1,5 +1,6 @@
-//! Manual, stable-channel updates. Neither the local HTTP control API nor the
-//! model can select a download URL, signing key or destination.
+//! Signed stable-channel updates. Background checks and downloads never apply
+//! an update. Neither the local HTTP control API nor the model can select a
+//! download URL, signing key or destination.
 use anyhow::{bail, ensure, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ring::{digest, signature};
@@ -9,18 +10,24 @@ use std::{
     fs::{self, File},
     io::{Cursor, Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    time::{Duration, Instant},
+    process::Command,
+    time::Duration,
 };
+#[cfg(not(windows))]
+use std::{process::Stdio, time::Instant};
 use tempfile::TempDir;
+
+#[cfg(windows)]
+mod windows;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const REPO: &str = "josephsteuerjr/praxis-relay";
 const KEY: &str = "UKnzWbyUmobt+3oXBAd3K1MNQqq2qf4605cASHeLtAs=";
 const MAX_ARCHIVE: usize = 200 * 1024 * 1024;
 const MAX_MANIFEST: usize = 64 * 1024;
+const WINDOWS_HEADLESS: &str = "praxis-relay-headless.exe";
 const HEADLESS: &str = if cfg!(windows) {
-    "praxis-relay-headless.exe"
+    WINDOWS_HEADLESS
 } else {
     "praxis-relay-headless"
 };
@@ -41,12 +48,14 @@ struct Release {
     tag_name: String,
     draft: bool,
     prerelease: bool,
+    body: Option<String>,
 }
 #[derive(Deserialize)]
 struct Manifest {
     repository: String,
     version: String,
     assets: BTreeMap<String, Asset>,
+    notes: Option<String>,
 }
 #[derive(Deserialize)]
 struct Asset {
@@ -162,7 +171,12 @@ fn version(s: &str) -> Result<[u32; 3]> {
     ensure!(numbers.next().is_none(), "Expected a stable version");
     Ok(result)
 }
-fn verify(manifest: &[u8], sig: &[u8], expected: &str, name: &str) -> Result<Asset> {
+fn verify(
+    manifest: &[u8],
+    sig: &[u8],
+    expected: &str,
+    name: &str,
+) -> Result<(Asset, Option<String>)> {
     signature::UnparsedPublicKey::new(&signature::ED25519, STANDARD.decode(KEY)?)
         .verify(manifest, sig)
         .map_err(|_| anyhow::anyhow!("Ошибка подписи манифеста обновления"))?;
@@ -179,7 +193,26 @@ fn verify(manifest: &[u8], sig: &[u8], expected: &str, name: &str) -> Result<Ass
         (1..=MAX_ARCHIVE).contains(&asset.bytes),
         "Недопустимый размер обновления"
     );
-    Ok(asset)
+    Ok((asset, doc.notes))
+}
+
+// GitHub's body is an unsigned display-only fallback. Never interpret markup
+// or forward terminal escape sequences to update-check.
+fn release_notes(signed: Option<&str>, body: Option<&str>) -> String {
+    for text in [signed, body].into_iter().flatten() {
+        let mut chars = text
+            .trim()
+            .chars()
+            .filter(|&c| c == '\n' || !c.is_control());
+        let mut notes: String = chars.by_ref().take(2048).collect();
+        if !notes.trim().is_empty() {
+            if chars.next().is_some() {
+                notes.push('…');
+            }
+            return notes;
+        }
+    }
+    String::new()
 }
 
 fn check_bytes(asset: &Asset, data: &[u8]) -> Result<()> {
@@ -255,6 +288,47 @@ fn exclusive(dir: &Path, name: &str) -> Result<File> {
 }
 const RUN: &str = ".praxis-relay-running.lock";
 const UPDATE: &str = ".praxis-relay-update.lock";
+const CACHE: &str = ".praxis-relay-update.cache";
+
+// One reserved slot under the UPDATE lock. No persistent trust state: the
+// fresh signed manifest, not the file's presence, decides whether it is ready.
+// A power cut during write_all can only leave this same slot to recheck.
+async fn cached_package(
+    dir: &Path,
+    asset: &Asset,
+    download: impl std::future::Future<Output = Result<Vec<u8>>>,
+    progress: &(dyn Fn(String) + Sync),
+) -> Result<Vec<u8>> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let path = dir.join(CACHE);
+    if plain_or_absent(&path)? {
+        progress("Проверяю сохранённое обновление…".into());
+        let mut data = Vec::new();
+        tokio::fs::File::open(&path)
+            .await?
+            .take(asset.bytes as u64 + 1)
+            .read_to_end(&mut data)
+            .await?;
+        if check_bytes(asset, &data).is_ok() {
+            progress("Обновление уже скачано и проверено".into());
+            return Ok(data);
+        }
+        tokio::fs::remove_file(&path).await?;
+        progress("Сохранённый файл не подходит. Скачиваю заново…".into());
+    }
+    let data = download.await?;
+    progress("Проверяю SHA-256…".into());
+    check_bytes(asset, &data)?;
+    let mut file = tokio::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&path)
+        .await?;
+    file.write_all(&data).await?;
+    file.flush().await?;
+    file.sync_all().await?;
+    Ok(data)
+}
 
 /// Protect a portable installation even across different RELAY_AUTH_DIRs.
 /// Never require a writable program directory just to run installed packages.
@@ -278,16 +352,17 @@ pub struct Prepared {
     _lock: File,
     target: Target,
     data: Vec<u8>,
-    manifest: Vec<u8>,
-    signature: Vec<u8>,
     pub version: String,
 }
 pub enum State {
     Info(String),
+    /// Stable version, short plain-text notes, portable install.
     Available(String, String, bool),
     Ready(Prepared),
 }
 
+/// `None` checks metadata only. `Some(version)` prepares the selected package
+/// without applying it; the CLI uses `Some("")` for the latest stable version.
 pub async fn fetch(install: Option<&str>, progress: &(dyn Fn(String) + Sync)) -> Result<State> {
     let client = reqwest::Client::builder()
         .user_agent(concat!("Praxis-Relay/", env!("CARGO_PKG_VERSION")))
@@ -329,11 +404,11 @@ pub async fn fetch(install: Option<&str>, progress: &(dyn Fn(String) + Sync)) ->
     let url = |file: &str| format!("https://github.com/{REPO}/releases/download/v{v}/{file}");
     let manifest = get(&client, url("UPDATE.json"), MAX_MANIFEST, None).await?;
     let signature = get(&client, url("UPDATE.json.sig"), 64, None).await?;
-    let asset = verify(&manifest, &signature, v, &name)?;
+    let (asset, notes) = verify(&manifest, &signature, v, &name)?;
     let Some(want) = install else {
         return Ok(State::Available(
             v.into(),
-            format!("{VERSION} → {v} · {name}"),
+            release_notes(notes.as_deref(), latest.body.as_deref()),
             target.portable(),
         ));
     };
@@ -351,15 +426,17 @@ pub async fn fetch(install: Option<&str>, progress: &(dyn Fn(String) + Sync)) ->
     fs::create_dir_all(&dir)?;
     let lock = exclusive(&dir, UPDATE)?;
     progress(format!("{VERSION} → {v} · {name}"));
-    let data = get(&client, url(&name), asset.bytes, Some(progress)).await?;
-    progress("Проверяю SHA-256…".into());
-    check_bytes(&asset, &data)?;
+    let data = cached_package(
+        &dir,
+        &asset,
+        get(&client, url(&name), asset.bytes, Some(progress)),
+        progress,
+    )
+    .await?;
     Ok(State::Ready(Prepared {
         _lock: lock,
         target,
         data,
-        manifest,
-        signature,
         version: v.to_owned(),
     }))
 }
@@ -389,9 +466,10 @@ fn plain_or_absent(path: &Path) -> Result<bool> {
 
 fn expected(target: &Target) -> Vec<&'static str> {
     let mut names = DOCS.to_vec();
-    names.push(HEADLESS);
     if target.format == Format::Windows {
-        names.push(DESKTOP);
+        names.extend([WINDOWS_HEADLESS, DESKTOP]);
+    } else {
+        names.push(HEADLESS);
     }
     names
 }
@@ -422,13 +500,27 @@ fn extract(dir: &Path, target: &Target, v: &str, data: &[u8]) -> Result<TempDir>
     };
     if target.format == Format::Windows {
         let mut z = zip::ZipArchive::new(Cursor::new(data))?;
-        ensure!(z.len() == DOCS.len() + 2, "Неверное число файлов ZIP");
+        // zip 4 indexes by name, collapsing repeated central-directory entries.
+        // Our small, single-disk ZIP must declare exactly as many entries as
+        // there are distinct names (both counts in the standard ZIP footer).
+        let footer = data[..data.len() - z.comment().len()]
+            .last_chunk::<22>()
+            .context("Неверный конец ZIP")?;
+        ensure!(
+            &footer[..4] == b"PK\x05\x06"
+                && footer[8..10] == footer[10..12]
+                && u16::from_le_bytes([footer[10], footer[11]]) as usize == z.len()
+                && (DOCS.len() + 1..=DOCS.len() + 2).contains(&z.len()),
+            "Неверное число файлов или повтор имени в ZIP"
+        );
         for i in 0..z.len() {
             let mut f = z.by_index(i)?;
             ensure!(f.is_file() && !f.is_symlink(), "Недопустимый тип файла ZIP");
             let name = f.name().to_owned();
             write(&name, &mut f)?;
         }
+        // With at least DOCS.len()+1 distinct files, only one EXE may be absent.
+        names.retain(|name| DOCS.contains(name));
     } else {
         let prefix = format!("praxis-relay-{v}-{}-headless", target.os_arch);
         let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(data));
@@ -463,20 +555,12 @@ fn extract(dir: &Path, target: &Target, v: &str, data: &[u8]) -> Result<TempDir>
     Ok(stage)
 }
 
-fn launch(program: &Path) -> Command {
-    let mut cmd = Command::new(program);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    cmd
-}
+#[cfg(not(windows))]
 fn probe(program: &Path, v: &str) -> Result<()> {
-    let mut child = launch(program)
+    let mut child = Command::new(program)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .env_remove("PRAXIS_VOICE_KEY")
         .arg("--update-probe")
         .arg(v)
@@ -497,6 +581,7 @@ fn probe(program: &Path, v: &str) -> Result<()> {
     }
 }
 
+#[cfg(any(not(windows), test))]
 fn swap(
     dir: &Path,
     stage: &Path,
@@ -504,7 +589,7 @@ fn swap(
     test: impl FnOnce() -> Result<()>,
 ) -> Result<PathBuf> {
     // Preflight the complete set before moving any file. Keep the backup on
-    // the same volume. NTFS permits renaming a running image, never truncate it.
+    // the same volume.
     for name in names {
         plain_or_absent(&dir.join(name))?;
     }
@@ -584,7 +669,10 @@ impl Prepared {
             } else {
                 "/usr/bin/xdg-open"
             };
-            let _ = Command::new(tool).env_remove("PRAXIS_VOICE_KEY").arg(&path).spawn();
+            let _ = Command::new(tool)
+                .env_remove("PRAXIS_VOICE_KEY")
+                .arg(&path)
+                .spawn();
         }
         Ok(format!(
             "Проверено и сохранено в {}. {method}",
@@ -592,9 +680,10 @@ impl Prepared {
         ))
     }
 
-    fn install(self, desktop: Option<bool>) -> Result<String> {
+    #[cfg(not(windows))]
+    fn install(self) -> Result<String> {
         let dir = root()?;
-        let running = exclusive(&dir, RUN)?;
+        let _running = exclusive(&dir, RUN)?;
         let passport = dir.join("BUILD-PASSPORT.json");
         if plain_or_absent(&passport)? {
             let old: serde_json::Value = serde_json::from_slice(&fs::read(passport)?)?;
@@ -606,83 +695,26 @@ impl Prepared {
         }
         let stage = extract(&dir, &self.target, &self.version, &self.data)?;
         let names = expected(&self.target);
-        let mut lease = Some(running);
         let v = &self.version;
-        let backup = swap(&dir, stage.path(), &names, || {
-            probe(&dir.join(HEADLESS), v)?;
-            if self.target.format == Format::Windows {
-                probe(&dir.join(DESKTOP), v)?;
-            }
-            if let Some(start) = desktop {
-                drop(lease.take());
-                restart(&dir, start, v)?;
-            }
-            Ok(())
-        })?;
+        let backup = swap(&dir, stage.path(), &names, || probe(&dir.join(HEADLESS), v))?;
+        let _ = fs::remove_file(dir.join(CACHE));
         Ok(format!(
             "Установлена версия {v}. Прежние файлы в {}",
             backup.display()
         ))
     }
 
-    /// The helper inherits the profile and receives only signed bytes over
-    /// stdin. It rechecks everything independently after the UI exits.
+    /// Called only after draining active requests and receiving confirmation.
     pub fn handoff(self, start: bool) -> Result<()> {
-        ensure!(
-            self.target.format == Format::Windows,
-            "Expected Windows portable ZIP"
-        );
-        let helper = root()?.join(HEADLESS);
-        ensure!(
-            plain_or_absent(&helper)?,
-            "Для обновления распакуйте оба EXE из Windows ZIP"
-        );
-        probe(&helper, VERSION).context("Установите оба EXE одной версии из Windows ZIP")?;
-        let mut child = launch(&helper)
-            .args([
-                "--apply-desktop",
-                &self.version,
-                if start { "start" } else { "idle" },
-            ])
-            .stdin(Stdio::piped())
-            .spawn()?;
-        let mut pipe = child.stdin.take().context("Нет канала установки")?;
-        pipe.write_all(&(self.manifest.len() as u32).to_le_bytes())?;
-        pipe.write_all(&self.manifest)?;
-        pipe.write_all(&self.signature)?;
-        pipe.write_all(&self.data)?;
-        Ok(())
-    }
-}
-
-fn desktop_cmd(dir: &Path, start: bool) -> Command {
-    let mut cmd = launch(&dir.join(DESKTOP));
-    cmd.arg(if start { "--start-api" } else { "--idle-api" });
-    cmd
-}
-
-fn restart(dir: &Path, start: bool, v: &str) -> Result<()> {
-    let token = uuid::Uuid::new_v4().to_string();
-    let marker = dir.join(format!(".relay-ready-{token}"));
-    let mut child = desktop_cmd(dir, start)
-        .env("RELAY_UPDATE_READY", &token)
-        .env("RELAY_UPDATE_RESULT", format!("Установлена версия {v}."))
-        .spawn()?;
-    let begin = Instant::now();
-    loop {
-        if let Some(status) = child.try_wait()? {
-            bail!("Окно завершилось при запуске ({status})");
+        #[cfg(windows)]
+        {
+            windows::handoff(self, Some(start))
         }
-        if fs::read_to_string(&marker).is_ok_and(|s| s == v) {
-            let _ = fs::remove_file(marker);
-            return Ok(());
+        #[cfg(not(windows))]
+        {
+            let _ = start;
+            bail!("Установите обновление средствами системы")
         }
-        if begin.elapsed() > Duration::from_secs(45) {
-            child.kill()?;
-            child.wait()?;
-            bail!("Окно не подтвердило запуск");
-        }
-        std::thread::sleep(Duration::from_millis(150));
     }
 }
 
@@ -696,65 +728,20 @@ pub fn desktop_ready() -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn apply_desktop(v: &str, start: bool) -> Result<()> {
-    let dir = root()?;
-    let target = detect(&std::env::current_exe()?.canonicalize()?)?;
-    ensure!(
-        target.format == Format::Windows,
-        "Unsupported desktop update"
-    );
-    let mut pipe = std::io::stdin().lock();
-    let mut size = [0; 4];
-    pipe.read_exact(&mut size)?;
-    let len = u32::from_le_bytes(size) as usize;
-    ensure!(len <= MAX_MANIFEST, "Manifest too large");
-    let mut manifest = vec![0; len];
-    pipe.read_exact(&mut manifest)?;
-    let mut signature = vec![0; 64];
-    pipe.read_exact(&mut signature)?;
-    let asset = verify(&manifest, &signature, v, &target.name(v))?;
-    let mut data = Vec::new();
-    pipe.take((asset.bytes + 1) as u64).read_to_end(&mut data)?;
-    check_bytes(&asset, &data)?;
-    let wait = Instant::now();
-    let lock = loop {
-        if let Ok(lock) = exclusive(&dir, UPDATE) {
-            break lock;
-        }
-        ensure!(
-            wait.elapsed() < Duration::from_secs(60),
-            "Другая установка занята"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    };
-    // Parent shutdown drops its running lease and releases WebView/single-instance.
-    std::thread::sleep(Duration::from_millis(800));
-    let prepared = Prepared {
-        _lock: lock,
-        target,
-        data,
-        manifest,
-        signature,
-        version: v.to_owned(),
-    };
-    if let Err(err) = prepared.install(Some(start)) {
-        desktop_cmd(&dir, start)
-            .env(
-                "RELAY_UPDATE_RESULT",
-                format!("Обновление не установлено. {err:#}"),
-            )
-            .spawn()?;
-        return Err(err);
-    }
-    Ok(())
-}
-
 pub(crate) async fn cli(install: bool) -> Result<()> {
     let state = fetch(install.then_some(""), &|s| eprintln!("{s}")).await?;
     let result = match state {
-        State::Info(s) | State::Available(_, s, _) => s,
+        State::Info(s) => s,
+        State::Available(v, notes, _) => format!("{VERSION} → {v}\n{notes}").trim_end().to_owned(),
         State::Ready(p) if p.native() => p.package(false)?,
-        State::Ready(p) => p.install(None)?,
+        #[cfg(windows)]
+        State::Ready(p) => {
+            let v = p.version.clone();
+            windows::handoff(p, None)?;
+            format!("Установлена версия {v}. Помощник завершит очистку после выхода.")
+        }
+        #[cfg(not(windows))]
+        State::Ready(p) => p.install()?,
     };
     println!("{result}");
     Ok(())
@@ -763,6 +750,136 @@ pub(crate) async fn cli(install: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notes_prefer_signed_text_and_bound_the_display_only_fallback() {
+        let legacy: Manifest =
+            serde_json::from_str(r#"{"repository":"r","version":"1.0.0","assets":{}}"#).unwrap();
+        let signed: Manifest = serde_json::from_str(
+            r#"{"repository":"r","version":"1.0.0","assets":{},"notes":"  Изменения  "}"#,
+        )
+        .unwrap();
+        let release: Release = serde_json::from_str(
+            r#"{"tag_name":"v1.0.0","draft":false,"prerelease":false,"body":"GitHub\r\ntext"}"#,
+        )
+        .unwrap();
+        let body = release.body.as_deref();
+        assert_eq!(release_notes(legacy.notes.as_deref(), body), "GitHub\ntext");
+        assert_eq!(release_notes(signed.notes.as_deref(), body), "Изменения");
+        assert_eq!(release_notes(Some(" \r\n"), None), "");
+        assert_eq!(release_notes(None, Some("\x1b[31m")), "[31m");
+        assert_eq!(
+            release_notes(None, Some(&"Ю".repeat(2049))),
+            format!("{}…", "Ю".repeat(2048))
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_reuses_only_an_intact_package_and_discards_bad_bytes_before_network() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let path = dir.join(CACHE);
+        let asset = Asset {
+            bytes: 3,
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+        };
+        let report = |_: String| {};
+        for invalid in ["", "ab", "abc!", "bad"] {
+            fs::write(&path, invalid).unwrap();
+            let download = async {
+                assert!(!path.exists());
+                Ok(b"abc".to_vec())
+            };
+            let data = cached_package(dir, &asset, download, &report)
+                .await
+                .unwrap();
+            assert_eq!(data.as_slice(), b"abc");
+            assert_eq!(fs::read(&path).unwrap(), data);
+            let no_network = async { bail!("a verified cache hit must not fetch the package") };
+            assert_eq!(
+                cached_package(dir, &asset, no_network, &report)
+                    .await
+                    .unwrap(),
+                data
+            );
+        }
+        // Same size, new manifest hash. Neither a stale file nor a bad
+        // replacement may be returned as ready.
+        let changed = Asset {
+            bytes: 3,
+            sha256: "0".repeat(64),
+        };
+        assert!(
+            cached_package(dir, &changed, async { Ok(b"abc".to_vec()) }, &report)
+                .await
+                .is_err()
+        );
+        assert!(!path.exists());
+        fs::write(&path, "ab").unwrap();
+        assert!(
+            cached_package(dir, &asset, async { bail!("offline") }, &report)
+                .await
+                .is_err()
+        );
+        assert!(!path.exists());
+        fs::create_dir(&path).unwrap();
+        assert!(
+            cached_package(dir, &asset, async { Ok(b"abc".to_vec()) }, &report)
+                .await
+                .is_err()
+        );
+        assert!(path.is_dir());
+    }
+
+    fn windows_zip(docs: &[&str], programs: &[&str]) -> Vec<u8> {
+        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for &name in docs.iter().chain(programs) {
+            archive
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            let content = if name == "BUILD-PASSPORT.json" {
+                r#"{"version":"1.6.1","target":"x86_64-pc-windows-msvc"}"#
+            } else {
+                "file"
+            };
+            archive.write_all(content.as_bytes()).unwrap();
+        }
+        archive.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn windows_zip_requires_all_docs_and_one_or_both_distinct_programs() {
+        let root = tempfile::tempdir().unwrap();
+        let target = Target {
+            os_arch: "windows-x64",
+            format: Format::Windows,
+        };
+        let unpack = |data: &[u8]| extract(root.path(), &target, "1.6.1", data);
+        let both = [DESKTOP, WINDOWS_HEADLESS];
+        for programs in [&both[..1], &both[1..], &both[..]] {
+            let stage = unpack(&windows_zip(DOCS, programs)).unwrap();
+            for name in both {
+                assert_eq!(stage.path().join(name).is_file(), programs.contains(&name));
+            }
+        }
+        assert!(unpack(&windows_zip(DOCS, &[])).is_err());
+        assert!(unpack(&windows_zip(&DOCS[1..], &both)).is_err());
+        assert!(unpack(&windows_zip(DOCS, &[DESKTOP, "local_auth/key"])).is_err());
+        assert!(extract(root.path(), &target, "1.6.2", &windows_zip(DOCS, &both)).is_err());
+        // ZipWriter refuses duplicates, but ZipArchive silently hides them.
+        // Change both copies of a placeholder name in an otherwise valid ZIP.
+        let alias = "praxis-relay-desktop.ex2";
+        let mut dup = windows_zip(DOCS, &[DESKTOP, alias]);
+        for _ in 0..2 {
+            let at = dup
+                .windows(alias.len())
+                .position(|w| w == alias.as_bytes())
+                .unwrap();
+            dup[at..at + alias.len()].copy_from_slice(DESKTOP.as_bytes());
+        }
+        assert!(unpack(&dup).is_err());
+    }
+
     #[test]
     fn stable_platform_and_origin() {
         for s in [
